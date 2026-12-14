@@ -2,7 +2,7 @@ use v5.26;
 use Future;
 use Future::AsyncAwait;
 use Future::IO;
-use Future::Selector 0.05;
+use Future::Selector;
 
 # Deliver typed ticks through $receive so layers inside this middleware
 # can handle them like protocol events. Example 14 subscribes in the app.

@@ -1,7 +1,7 @@
 use v5.26;
 use Future::AsyncAwait;
 use Future::IO;
-use Future::Selector 0.05;
+use Future::Selector;
 
 async sub app {
     my ($scope, $receive, $send) = @_;

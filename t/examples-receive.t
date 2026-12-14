@@ -7,8 +7,8 @@ use Future::AsyncAwait;
 use Future::IO;
 
 plan skip_all => 'selector examples require Perl 5.26' if $] < 5.026;
-plan skip_all => 'selector examples require Future::Selector 0.05'
-    unless eval { require Future::Selector; Future::Selector->VERSION(0.05); 1 };
+plan skip_all => 'selector examples require Future::Selector'
+    unless eval { require Future::Selector; 1 };
 
 $SIG{ALRM} = sub { die "receive test timed out\n" };
 alarm 25;

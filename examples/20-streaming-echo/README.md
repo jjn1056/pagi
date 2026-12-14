@@ -11,7 +11,7 @@ When both are ready the loop handles input first. EOF stops further
 ticks, including a tick ready in that same batch. One loop awaits every
 send and releases pending waits on exit. Errors reach the caller.
 
-Requires Perl 5.26 or newer and `Future::Selector` 0.05. See the local [cpanfile](cpanfile).
+Requires Perl 5.26 or newer and `Future::Selector`. See the local [cpanfile](cpanfile).
 
 ## Quick Start
 

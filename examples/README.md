@@ -26,7 +26,7 @@ pagi-server --app examples/05-sse-broadcaster/app.pl --port 5000
 ```
 
 Most examples run on Perl 5.24 or later. Examples 14, 17, 18 and 20
-require Perl 5.26 or later and `Future::Selector` 0.05.
+require Perl 5.26 or later and `Future::Selector`.
 
 Examples assume you understand the core specification -- see L<PAGI::Tutorial>
 and L<PAGI::Spec>.

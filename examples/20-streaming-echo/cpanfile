@@ -3,5 +3,5 @@
 requires 'perl', '5.026';
 requires 'Future::AsyncAwait', '0.66';
 requires 'Future::IO';
-requires 'Future::Selector', '0.05';
+requires 'Future::Selector';
 requires 'PAGI::Server';   # the reference server (provides pagi-server)

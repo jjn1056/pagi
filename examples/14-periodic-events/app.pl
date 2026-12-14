@@ -2,7 +2,7 @@ use v5.26;
 use Future;
 use Future::AsyncAwait;
 use Future::IO;
-use Future::Selector 0.05;
+use Future::Selector;
 use JSON::PP ();
 
 # A periodic background event source, rooted in the lifespan scope, plus the
