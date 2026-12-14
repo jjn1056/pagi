@@ -1,7 +1,7 @@
 use strict;
 use warnings;
 use Future::AsyncAwait;
-use JSON::MaybeXS (); # for pretty output (optional)
+use JSON::MaybeXS ();
 
 async sub app {
     my ($scope, $receive, $send) = @_;

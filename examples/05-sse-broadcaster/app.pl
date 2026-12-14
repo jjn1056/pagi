@@ -1,14 +1,7 @@
 use strict;
 use warnings;
 use Future::AsyncAwait;
-
-# Try to load Future::IO for loop-agnostic sleep, fall back to immediate if not available
-my $HAS_FUTURE_IO = eval { require Future::IO; 1 };
-
-sub maybe_sleep {
-    my ($seconds) = @_;
-    return $HAS_FUTURE_IO ? Future::IO->sleep($seconds) : Future->done;
-}
+use Future::IO;
 
 async sub app {
     my ($scope, $receive, $send) = @_;
@@ -29,7 +22,7 @@ async sub app {
     );
 
     for my $msg (@events) {
-        await $conn->cancel_on_end(sub { maybe_sleep(1) });
+        await $conn->cancel_on_end(sub { Future::IO->sleep(1) });
         return unless $conn->is_connected;
         await $send->({ type => 'sse.send', %$msg });
     }

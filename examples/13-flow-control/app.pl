@@ -1,6 +1,7 @@
 use strict;
 use warnings;
 use Future::AsyncAwait;
+use Future::IO;
 
 # Conflation under backpressure with pagi.transport.
 #
@@ -13,19 +14,11 @@ use Future::AsyncAwait;
 # Control"). With a fast client nothing is skipped; throttle the client (see the
 # README) to watch the feed conflate.
 
-# Loop-agnostic sleep, with a graceful fallback if Future::IO isn't installed.
-my $HAS_FUTURE_IO = eval { require Future::IO; 1 };
-
-sub maybe_sleep {
-    my ($seconds) = @_;
-    return $HAS_FUTURE_IO ? Future::IO->sleep($seconds) : Future->done;
-}
-
 # Stand-in for a real high-frequency source (market data, a sensor, a metrics
 # stream): a fresh reading every 20ms, padded to ~2KB so a throttled client
 # builds a visible backlog within a few seconds.
 async sub current_reading {
-    await maybe_sleep(0.02);
+    await Future::IO->sleep(0.02);
     return scalar(localtime) . ' ' . ('.' x 2000);
 }
 

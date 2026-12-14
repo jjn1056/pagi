@@ -14,12 +14,19 @@ of why PAGI is a foundation worth building on. If you read one example, read
 this one.
 
 ## Requirements
-- Perl 5.24+ with `Future::AsyncAwait`
-- Examples 14, 17, 18 and 20 require Perl 5.26+ and `Future::Selector` 0.05.
-  Each example lists its dependencies in its `cpanfile`.
-- For timers/sleeps: `Future::IO` (loop-agnostic)
-- A PAGI server to run them. We use the reference server from the `PAGI-Server`
-  distribution: `pagi-server examples/01-hello-http/app.pl --port 5000`
+
+Each example has a `cpanfile` listing its Perl version, modules and the
+reference server. To install the dependencies and run the
+[SSE broadcaster](05-sse-broadcaster/README.md), use these commands
+from the PAGI root.
+
+```bash
+cpanm --installdeps ./examples/05-sse-broadcaster
+pagi-server --app examples/05-sse-broadcaster/app.pl --port 5000
+```
+
+Most examples run on Perl 5.24 or later. Examples 14, 17, 18 and 20
+require Perl 5.26 or later and `Future::Selector` 0.05.
 
 Examples assume you understand the core specification -- see L<PAGI::Tutorial>
 and L<PAGI::Spec>.
@@ -55,7 +62,7 @@ How you poke an example depends on its protocol:
 6. `06-lifespan-state` - lifespan protocol with shared state
 7. `07-extension-fullflush` - middleware using the `fullflush` extension
 8. `08-tls-introspection` - prints TLS metadata when present
-9. `11-job-runner` - background job processing (uses `IO::Async` directly for timers/subprocesses)
+9. `11-job-runner` - background job processing with `Future::IO` timers
 10. `12-utf8` - UTF-8 handling demonstration
 11. `13-flow-control` - conflation under backpressure via the `pagi.transport` handle
 12. [14-periodic-events](14-periodic-events/README.md) - cancel a request’s idle tick wait while the worker keeps both timers running

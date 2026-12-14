@@ -1,0 +1,6 @@
+requires 'perl', '5.024';
+requires 'Future';
+requires 'Future::AsyncAwait';
+requires 'Future::IO';
+requires 'JSON::MaybeXS';
+requires 'PAGI::Server';

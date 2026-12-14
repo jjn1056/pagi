@@ -4,6 +4,7 @@ use strict;
 use warnings;
 
 use Exporter 'import';
+use Future;
 use Future::AsyncAwait;
 use Future::IO;
 
