@@ -416,14 +416,20 @@ event and any applicable connection-state object.
 Applications SHOULD NOT cancel the Future returned by C<$send>; beyond what a
 protocol specification says (see L<PAGI::Spec::Www/"Sends Are Sequential">),
 the effect of cancelling one is unspecified. The exception is a send the
-server is discarding as above: cancelling its Future, as racing work against
-the scope's end does, has no effect on the server.
+server is discarding as above. Cancelling that Future has no effect on
+the server. These timing guarantees apply to the bare server send. A
+wrapper may still be awaiting its own work after the server consumes or
+discards the event. Neither successful completion nor a clean end proves
+that the peer received the bytes.
 
 =head3 Application Completion Contract
 
 B<The application's returned Future represents request completion.> When this Future resolves, the server considers the response finished and may close the connection, write access logs, or handle the next request.
 
-Applications B<must> await all C<$send> calls before their Future completes:
+Before successful completion an application B<MUST> await every send
+through the C<$send> it received. It may join concurrent sends. If one
+fails, allow the others to settle before cleanup. The server tracks the
+outer application Future through shutdown, subject to its deadline.
 
     # CORRECT: await all sends
     async sub app {
@@ -556,6 +562,37 @@ itself is inert (see L</Application Completion Contract>). A middleware that
 needs to observe or rewrite the response does so by wrapping C<$send> or
 C<$receive>, never by reading the return value.
 
+When middleware promises an audit as part of a send, the Future it
+returns B<MUST> include both the downstream send and the audit.
+
+    my $wrapped = async sub {
+        my ($event) = @_;
+        await $send->($event);
+        await $audit->record($event);
+    };
+    await $app->($scope, $receive, $wrapped);
+
+The HTTP chunk, SSE event or WebSocket frame may already have reached
+the peer when the audit fails. The caller can handle the failure or
+propagate it. Middleware B<MUST NOT> start a second response after
+headers have been committed.
+
+A receive wrapper can await work between receiving an event and handing
+it to the application.
+
+    my $wrapped_receive = async sub {
+        my $event = await $receive->();
+        await $audit->record($event);
+        return $event;
+    };
+
+If the application cancels this Future during the audit, the server has
+already delivered the event. Cancellation can interrupt the audit and
+the next receive may return a different event. Keep the original receive
+if its result still matters. Middleware need not replay events, maintain
+a cancellation-safe queue or undo side effects. If it promises to finish
+an operation even after cancellation, it remains responsible for doing so.
+
 Middleware B<must not> mutate the original C<$scope> in place; clone before
 modifying:
 
@@ -615,7 +652,13 @@ disconnect B<must> be resolved with that disconnect event, however many are
 pending: the event reports the scope's end, so no waiting receive is left
 behind.
 
-Applications receiving these events should immediately halt unnecessary work, optionally send minimal acknowledgments if the protocol allows it, and perform cleanup for open resources or background tasks. Servers must also ensure timely cleanup after the application finishes its cancellation handling.
+Stop unnecessary work when the scope ends. WWW applications can use
+C<cancel_on_end> for an owned read or timer. Scope end does not cancel
+arbitrary application or middleware awaits. Await sends, required writes
+and cleanup separately and give them their own deadlines. Cancelling a
+Future does not establish that a database transaction rolled back.
+Explicit application cancellation and server shutdown deadlines still
+apply. Servers must clean up promptly once the application finishes.
 
 =head3 Error Handling
 

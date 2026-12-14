@@ -1,43 +1,29 @@
 # 17 – Event Middleware (delivering your own events through `$receive`)
 
-The **composable** way to surface your own events: a middleware owns the event
-source and folds its events into the `$receive` the app sees, so the app's `tick`
-events arrive on the **same channel** as the protocol events (`http.request`,
-`http.disconnect`). The app never reaches into shared state for a source — it just
-awaits the next event and switches on `type`.
-
-This is the "right way" companion to **`14-periodic-events`**, which exposes the
-same source the *easy* way — a hub the handlers pull from with `$hub->next_tick`.
-
-## Why deliver through `$receive`?
-
-Because the events ride **in the `$receive` stream** as ordinary typed events,
-every other middleware in the stack can act on them — log them, gate them,
-transform them, fold in more — exactly as it does for protocol events. A source a
-handler pulls from a shared object is a **side-channel** the middleware pipeline
-can't see. Events on `$receive` are first-class to that pipeline; method calls on
-a state-stashed object are not.
-
-The app is also fully **decoupled** from the source: it depends only on the event
-contract (a `type` and some fields), so the source can be swapped — an in-memory
-ticker here, a Redis-backed channel in production — without touching a line of the
-app. This is exactly the shape `PAGI::Middleware::Channels` uses to fan events
-across workers and hosts.
+The middleware delivers `tick` alongside `http.request` and
+`http.disconnect`. The application awaits `$receive->()` and dispatches
+on `type`. Other layers inside the wrapper can log or transform ticks.
+When just the handler needs the source, [example 14](../14-periodic-events/README.md)
+shows a direct subscription.
 
 ## How it fits together
 
-```
-with_ticks($app)            # the middleware: owns the ticker (lifespan), wraps $receive
-   └── $app                 # pure: await $receive->(); switch on $event->{type}
-```
+`with_ticks` starts a ticker at lifespan startup and stops it on shutdown.
+For each request, one selector watches a protocol receive and a subscription
+to the next tick. If a tick arrives while another layer is processing input,
+that receive stays alive. Replacing it could lose the message.
 
-- **The middleware** (`with_ticks`) owns the source. On `lifespan` startup it
-  starts a `Future::Selector`-held ticker, rooted in its own frame; for each
-  request it wraps `$receive` to race the next protocol event against the next
-  tick (without cancelling the long-lived `$receive`).
-- **The app** is pure. It sends a streaming response, then loops:
-  `await $receive->()` and switches on `type` — a `tick` and an `http.disconnect`
-  arrive the same way.
+This example assumes a single reader. Finish or cancel one call to
+`$receive` before starting another. If the reader cancels, the middleware
+keeps the pending selection. A disconnect that arrives before the retry
+is still waiting for the reader.
+
+A selection can return both results. The wrapper hands back one event
+per call and saves the other for the next call. It replaces only consumed
+waits, propagates failures and releases outstanding waits when the inner
+application finishes.
+
+Requires Perl 5.26 or newer and `Future::Selector` 0.05. See the local [cpanfile](cpanfile).
 
 ## Routes
 
@@ -71,13 +57,10 @@ curl -N localhost:5017/
 
 Like `14-periodic-events`, the ticker is in-memory and **per process**: in
 multi-worker (`--workers N`) or multi-node deployments each process has its own.
-To deliver one event source across processes, the source behind the middleware
-must be an external broker — see `PAGI::Middleware::Channels` with its Redis
-backend, which is this exact `$receive`-wrapping pattern with a cross-process
-source.
+Use a shared external source if the same tick must reach multiple workers.
 
 ## Spec References
 
-- Writing your own event source, easy way and right way – `PAGI::EventLoops`
-- The easy-way counterpart – `examples/14-periodic-events`
+- Keeping input across ticks – `PAGI::EventLoops`
+- Application-owned subscription – `examples/14-periodic-events`
 - Lifespan scope and shared state – `PAGI::Spec::Lifespan`

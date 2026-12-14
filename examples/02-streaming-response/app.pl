@@ -34,6 +34,7 @@ async sub app {
 
     # First, drain any request body
     await drain_request($receive);
+    return unless $conn->is_connected;
 
     # Start the response with chunked encoding and trailers
     await $send->({
@@ -43,15 +44,11 @@ async sub app {
         trailers => 1,
     });
 
-    # The body is the work. run_until_end runs it while the request is open:
-    # if the client leaves, the work is cancelled at its next await (a send
-    # or the sleep).
-    await $conn->run_until_end(async sub {
-        for my $n (1 .. 3) {
-            await Future::IO->sleep(1) if $n > 1;
-            await $send->({ type => 'http.response.body', body => "Chunk $n\n", more => 1 });
-        }
-    });
+    for my $n (1 .. 3) {
+        await $conn->cancel_on_end(sub { Future::IO->sleep(1) }) if $n > 1;
+        last unless $conn->is_connected;
+        await $send->({ type => 'http.response.body', body => "Chunk $n\n", more => 1 });
+    }
 
     # The end of the response, and its trailer, say the body is complete, so
     # they go only to a client that is still there.
@@ -60,6 +57,7 @@ async sub app {
         return;
     }
     await $send->({ type => 'http.response.body', body => '', more => 0 });
+    return unless $conn->is_connected;
     await $send->({
         type    => 'http.response.trailers',
         headers => [ [ 'x-stream-complete', '1' ] ],

@@ -7,14 +7,12 @@ Handles the WebSocket protocol:
 4. Stops when `websocket.disconnect` arrives (the client closed or left), or
    when the client sends `bye`.
 
-The echo loop runs in `$conn->run_until_end`; the Close goes out after it,
-only if the client is still connected. So a `bye` ends the session from the
-server's side with `websocket.close` 1000, and a client that closed or left
-gets nothing more. Afterwards the app logs how the session ended, read from
-the connection: `disconnect_reason` for an abnormal end, `close_code` for a
-client's polite close.
+The receive already reports peer Close. No timer or cancellation helper
+is needed. A live `bye` requests one local Close with code 1000.
 
 ## Quick Start
+
+Run from the PAGI root with a WWW 0.7 server. [Handler](app.pl)
 
 **1. Start the server:**
 
@@ -50,4 +48,4 @@ ws.onopen = () => ws.send('Hello from browser!');
 ## Spec References
 
 - WebSocket scope & events – `PAGI::Spec::Www`
-- `run_until_end`, `is_connected` – `PAGI::Spec::Www`, "Connection Object Interface"
+- `websocket.disconnect`, `is_connected` – `PAGI::Spec::Www`, "Connection Object Interface"

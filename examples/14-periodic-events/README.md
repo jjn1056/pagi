@@ -29,18 +29,17 @@ assume any particular loop.
   `$hub->next_tick` to get a `Future` the background source resolves on the next
   tick, and awaits it. Non-blocking, so other requests are served while this one
   waits.
-- `GET /stream` – a **long-running stream**: it holds the connection open and
-  emits one NDJSON line (`{"tick":N}`) every time the background source ticks,
-  until the client disconnects. The handler produces nothing on its own — it just
-  relays events from a source *outside* the request code. This is the pattern for
-  streaming apps (live feeds, progress, notifications) that react to events
-  happening elsewhere.
+- `GET /stream` emits one NDJSON line (`{"tick":N}`) per tick. After
+  draining the request body the handler has no more input to read. It
+  uses `cancel_on_end` for the next tick and awaits each send directly.
+  A disconnect releases the pending subscription. A send that has already
+  started can still finish or report an error.
 
-**Two background sources, one selector.** A fast `ticker` (every 2s) drives
-`count`, `/next`, and `/stream`; a slower `heartbeat` (every 5s) drives `beats`.
-Both run on a single `Future::Selector`, which multiplexes them and makes a
-failure in either surface rather than vanish. Adding a third source is one more
-`$selector->add`.
+The lifespan handler owns two timers. One wakes tick subscribers every
+two seconds, the other updates `beats` every five seconds. One selector
+keeps both timers running independently. Shutdown stops both. Compare
+[example 17](../17-event-middleware/README.md) when other middleware
+needs to see ticks through `$receive`.
 
 ## Sharing state with the background source
 
@@ -52,6 +51,8 @@ store one hub and reach it through that shared reference — we never *replace* 
 top-level `state` key (e.g. `$state->{count}++` in a request would change only
 that request's copy and silently desync the rest). The hub encapsulates the
 rule: it owns its waiter list and only ever mutates it in place.
+
+Requires Perl 5.26 or newer and `Future::Selector` 0.05. See the local [cpanfile](cpanfile).
 
 ## Quick Start
 

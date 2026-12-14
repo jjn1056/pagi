@@ -257,9 +257,20 @@ client (e.g., request body chunks, WebSocket messages).
 =item C<$send>
 
 Async coderef that takes an event hashref and returns a Future. Used to send
-responses back to the client.
+responses back to the client. Await the complete send, including any
+middleware work. Success alone does not establish client delivery.
 
 =back
+
+On WWW 0.7 scopes, stop an idle read when the client leaves. A send already
+in progress can still report an error. Await it outside the disposable read.
+
+    my $conn = $scope->{'pagi.connection'};
+    my $text = await $conn->cancel_on_end(sub { $feed->next_text });
+    return unless $conn->is_connected && defined $text;
+    await $send->({ type => 'sse.send', data => $text });
+
+See L<PAGI::Spec::Www/Connection Object Interface> and L<PAGI::Cookbook>.
 
 =head2 Scope Types
 

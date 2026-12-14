@@ -15,6 +15,8 @@ this one.
 
 ## Requirements
 - Perl 5.24+ with `Future::AsyncAwait`
+- Examples 14, 17, 18 and 20 require Perl 5.26+ and `Future::Selector` 0.05.
+  Each example lists its dependencies in its `cpanfile`.
 - For timers/sleeps: `Future::IO` (loop-agnostic)
 - A PAGI server to run them. We use the reference server from the `PAGI-Server`
   distribution: `pagi-server examples/01-hello-http/app.pl --port 5000`
@@ -46,22 +48,22 @@ How you poke an example depends on its protocol:
 
 ## Example List
 1. `01-hello-http` - minimal HTTP response
-2. `02-streaming-response` - chunked body, trailers, disconnect handling
+2. [02-streaming-response](02-streaming-response/README.md) - drain the request, guard the interval and recheck before trailers
 3. `03-request-body` - reads multi-event request bodies
-4. `04-websocket-echo` - handshake and echo loop; `bye` closes from the server's side, after `run_until_end`
-5. `05-sse-broadcaster` - server-sent events
+4. [04-websocket-echo](04-websocket-echo/README.md) - echo text and bytes, then close once on `bye`
+5. [05-sse-broadcaster](05-sse-broadcaster/README.md) - interrupt a quiet interval and close on live EOF
 6. `06-lifespan-state` - lifespan protocol with shared state
 7. `07-extension-fullflush` - middleware using the `fullflush` extension
 8. `08-tls-introspection` - prints TLS metadata when present
 9. `11-job-runner` - background job processing (uses `IO::Async` directly for timers/subprocesses)
 10. `12-utf8` - UTF-8 handling demonstration
 11. `13-flow-control` - conflation under backpressure via the `pagi.transport` handle
-12. `14-periodic-events` - an in-app periodic event source, the *easy way*: a long-poll endpoint, a long-running `/stream`, and two sources on one `Future::Selector` (handlers pull from a shared hub)
-13. `17-event-middleware` - the same source the *right way*: a middleware owns it and delivers its events through `$receive`, so the app just awaits events and switches on `type`
-14. `18-bidirectional-websocket` - full-duplex WebSocket: a receive-loop and an unsolicited server send-loop running concurrently (two branches joined with `wait_any`)
+12. [14-periodic-events](14-periodic-events/README.md) - cancel a request’s idle tick wait while the worker keeps both timers running
+13. [17-event-middleware](17-event-middleware/README.md) - combine protocol events and ticks in middleware and deliver both through `$receive`
+14. [18-bidirectional-websocket](18-bidirectional-websocket/README.md) - keep a receive across ticks and let one loop handle echo and Close
 15. `19-shutdown-cleanup` - per-connection cleanup that finishes before the process exits: a WebSocket app saves each session asynchronously on its `server_shutdown` disconnect, and `lifespan.shutdown` runs after them all
-16. `20-streaming-echo` - an HTTP request body and response body streamed at once: each uploaded number answered as it arrives while a ticker runs on its own, both in one `run_until_end` (the HTTP twin of 18)
-17. `21-sse-endings` - every way an event stream ends -- completed, client left, server idle or write timeout, shutdown, the app's own deadline, a failing source -- and how the app tells them apart after `run_until_end`
+16. [20-streaming-echo](20-streaming-echo/README.md) - keep every upload chunk across ticks and finish the last send before reporting the total
+17. [21-sse-endings](21-sse-endings/README.md) - distinguish a source failure from a send failure and stop on deadline
 
 ## Embedding & event loops
 

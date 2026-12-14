@@ -1,37 +1,21 @@
 # 20 – Streaming Echo (an HTTP body in and out at once)
 
-An HTTP request body and its response body are both streams, and a handler
-can work on both at the same time. Here the client uploads numbers, one per
-line, and the server:
+Upload one number per line. The server replies with the running total and sends progress ticks. EOF stops the timer. A tick already in flight finishes before the summary.
 
-- **in** – answers each number with the running total as soon as it arrives;
-- **out** – sends a progress `tick` every second, on its own, whatever the
-  client is doing.
+One `Future::Selector` watches one receive and one timer. Incoming traffic
+leaves the timer running. Ticks leave the receive running, even if middleware
+has taken a message off the wire and is still processing it. Each result
+is consumed once before that source is registered again.
 
-When the upload ends, the ticker stops and the summary goes out. If the client
-leaves first, both stop and nothing more is sent.
+When both are ready the loop handles input first. EOF stops further
+ticks, including a tick ready in that same batch. One loop awaits every
+send and releases pending waits on exit. Errors reach the caller.
 
-## The pattern
-
-Both directions run inside one `run_until_end` on the connection object,
-joined with `wait_any`. Data goes out inside it; the ending goes out after
-it, only if the client is still there:
-
-```perl
-await $conn->run_until_end(sub { Future->wait_any($read->(), $tick->()) });
-
-return unless $conn->is_connected;    # the client left: nothing more to send
-await $send->({ type => 'http.response.body', body => "done: ...\n", more => 0 });
-```
-
-The upload ending finishes the read branch, and `wait_any` cancels the ticker.
-The client leaving ends the scope, and `run_until_end` cancels both. The two
-branches send at the same time without a queue between them: since Www 0.7
-the server keeps a scope's sends in the order they were called.
-
-It's the HTTP twin of `18-bidirectional-websocket`.
+Requires Perl 5.26 or newer and `Future::Selector` 0.05. See the local [cpanfile](cpanfile).
 
 ## Quick Start
+
+Run from the PAGI root with a WWW 0.7 server. [Handler](app.pl)
 
 ```bash
 pagi-server --app examples/20-streaming-echo/app.pl --port 5020
@@ -75,5 +59,5 @@ it sends more of its upload, so the order shows but not the timing:
 
 ## Spec References
 
-- `run_until_end`, `is_connected` – `PAGI::Spec::Www`, "Connection Object Interface"
+- Keeping input across ticks – `PAGI::EventLoops`
 - Sends Are Sequential – `PAGI::Spec::Www`

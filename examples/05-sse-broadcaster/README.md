@@ -3,12 +3,14 @@
 Streams `text/event-stream` data by emitting:
 - `sse.start` (replaces `http.response.start` for SSE).
 - Multiple `sse.send` events with UTF-8 text payloads.
-- The events run in `$conn->run_until_end`, so the stream stops at its next
-  wait when the client leaves.
+- Only the interval goes inside `cancel_on_end`. The handler waits for
+  each send even if the subscriber leaves during it.
 - `sse.close` only when every event went: a stream cut short does not claim
   to be complete.
 
 ## Quick Start
+
+Run from the PAGI root with a WWW 0.7 server. [Handler](app.pl)
 
 **1. Start the server:**
 

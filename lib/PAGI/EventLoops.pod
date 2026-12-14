@@ -315,23 +315,67 @@ examples above).
 
 =item *
 
-B<A fixed set:> the Future combinators. C<Future-E<gt>wait_any(@f)> resolves on the
-first to finish and cancels the rest; C<Future-E<gt>needs_all(@f)> waits for all
-and fails if any one does. Reach for these when you know the futures up front.
+B<Disposable alternatives.> C<< Future->wait_any(@f) >> completes on
+the first result and cancels the remaining operations. Use it when
+you have finished with every losing operation. For instance, lifespan
+shutdown can stop the worker's timers.
 
 =item *
 
-B<An ongoing set:> L<Future::Selector>. It holds a set of B<generators>, each
-producing a future; when one completes, the selector calls that generator again
-for the next. C<< $selector->run >> drives the whole set and B<fails if any source
-fails>, so a crashing background source surfaces instead of vanishing silently.
-Reach for it when you have one or more long-lived sources that keep producing.
+B<Independent sources.> Keep one L<Future::Selector> for the life
+of the loop. When a timer expires the pending input still matters.
+When a message arrives the timer keeps its original deadline.
 
 =back
 
-The periodic source below uses all three: Future::IO timers (one future each), a
-Future::Selector to keep two sources regenerating and to propagate their failures,
-and C<wait_any> to race the running selector against shutdown.
+=head2 Keeping input across ticks
+
+For an ordinary message, C<< await $receive->() >> is enough. Suppose
+the application also sends a tick every second. The server hands a
+number to receive middleware, which starts an audit. A tick fires.
+Cancelling the wrapped receive now can lose that number, even though
+cancelling a pending B<server> receive consumes nothing.
+
+Register each Future once. Keep it in the selector until you consume
+its result. Repeatedly attaching callbacks to a pending receive on
+each tick can leave thousands of callbacks waiting for a single message.
+
+    use Future::Selector 0.05;
+
+    my $selector = Future::Selector->new;
+    $selector->add(data => 'input', f => $receive->());
+    $selector->add(data => 'tick',  f => Future::IO->sleep(1));
+
+    while ($conn->is_connected) {
+        my %ready = await $selector->select;
+        if (my $input = $ready{input}) {
+            my $event = $input->get;
+            last if $event->{type} eq 'websocket.disconnect';
+            await handle_message($event);
+            last unless $conn->is_connected;
+            $selector->add(data => 'input', f => $receive->());
+        }
+        if ($ready{tick} && $conn->is_connected) {
+            await $send->({ type => 'websocket.send', text => 'tick' });
+            last unless $conn->is_connected;
+            $selector->add(data => 'tick', f => Future::IO->sleep(1));
+        }
+    }
+
+This excerpt shows the selection step. Use a distinct key for each
+source and check both keys. One selection can return several pairs.
+A failed source fails the selection. A cancelled source is ignored,
+so cancellation alone cannot wake a selector waiting for input.
+
+F<examples/18-bidirectional-websocket> and F<examples/20-streaming-echo>
+keep references to the two waits and cancel outstanding operations when
+the loop finishes, even on failure. They give input priority so a local
+Close or HTTP EOF stops ticks immediately. One loop awaits each send
+directly. A send already in progress can still finish or fail while
+the peer is gone. Await required cleanup directly as well.
+
+The selector examples require Perl 5.26 or newer and L<Future::Selector>
+0.05. Ordinary PAGI applications can still use Perl 5.24.
 
 =head2 A periodic source, rooted in lifespan
 
@@ -362,198 +406,47 @@ The hub owns its waiter list and only ever mutates it in place:
             # splice drains the list IN PLACE (never reassigns the slot); iterating
             # the drained copy means a subscriber that re-subscribes synchronously
             # cannot grow the list we are walking.
-            $_->done($self->{count}) for splice @{ $self->{waiters} };
+            my @waiting = splice @{ $self->{waiters} };
+            $_->done($self->{count}) for grep { !$_->is_ready } @waiting;
         }
     }
 
-Start the sources in the lifespan handler and hold them in a L<Future::Selector>.
-Two share one selector here -- a fast C<ticker> and a slower C<heartbeat>. Because
-the selector lives in the lifespan handler's frame, and the server holds that
-handler, the sources are retained for the app's lifetime with B<no file-scoped
-variables>:
+The lifespan handler starts two timers. Each tick wakes waiting
+requests every two seconds. A heartbeat updates a counter every five
+seconds. The selector replaces each expired timer independently.
+C<< await Future->wait_any($shutdown, $sources) >> stops both timers
+at shutdown and lets a source failure reach the lifespan handler.
+Each worker has its own hub. A feed shared across workers needs a
+source accessible to all of them.
 
-    async sub handle_lifespan {
-        my ($scope, $receive, $send) = @_;
-        my $hub = ($scope->{state} //= {})->{ticks} = TickHub->new;   # stored once
+=head2 Choosing where to handle a tick
 
-        while (1) { last if (await $receive->())->{type} eq 'lifespan.startup' }
-        await $send->({ type => 'lifespan.startup.complete' });
+In F<examples/14-periodic-events> the application subscribes directly.
+The C</stream> route has drained the HTTP request body. While waiting for
+the next tick it only needs to know whether the client is still there.
 
-        my $selector = Future::Selector->new;
-        $selector->add(data => 'ticker', gen => async sub {
-            await Future::IO->sleep(2);          # a Future::IO timer names no loop
-            $hub->publish;
-            return;
+    my $conn = $scope->{'pagi.connection'};
+    while ($conn->is_connected) {
+        my $tick = await $conn->cancel_on_end(sub { $hub->next_tick });
+        last unless $conn->is_connected;
+        await $send->({
+            type => 'http.response.body', body => qq({"tick":$tick}\n), more => 1,
         });
-        $selector->add(data => 'heartbeat', gen => async sub {
-            await Future::IO->sleep(5);          # a second, independent source
-            $hub->beat;
-            return;
-        });
-
-        # Run the source until shutdown. If a source fails, run() fails and the
-        # error propagates out of this handler for the server to log -- it does
-        # not vanish.
-        my $shutdown = (async sub {
-            while (1) { return if (await $receive->())->{type} eq 'lifespan.shutdown' }
-        })->();
-        await Future->wait_any($shutdown, $selector->run);
-
-        await $send->({ type => 'lifespan.shutdown.complete' });
     }
 
-The HTTP handler "listens" for the next tick by subscribing to the hub and
-awaiting the Future it returns. While it waits, the loop serves every other
-request:
+Disconnect cancels this subscriber's wait. The worker continues to
+publish ticks for the other clients.
 
-    async sub handle_http {
-        my ($scope, $receive, $send) = @_;
-        my $hub = $scope->{state}{ticks};
-        # ... drain the request body ...
-
-        if (($scope->{path} // '/') eq '/next') {
-            await reply($send, 200, { tick => await $hub->next_tick });   # wakes on the next tick
-        }
-        else {
-            await reply($send, 200, { count => $hub->count, beats => $hub->beats });
-        }
-    }
-
-That is the whole pattern: a source on a branch of the tree resolving Futures, and
-a handler that awaits them.
-
-The same hub also powers a B<long-running stream>. Instead of awaiting one tick
-and replying, a handler can hold the connection open and, in a loop, await
-C<< $hub->next_tick >> and emit each one as a response-body chunk (C<more =E<gt> 1>)
-until the client disconnects -- a stream whose content is driven entirely by
-events B<outside> the request. This is the shape of live feeds, progress streams,
-and notification endpoints. F<examples/14-periodic-events> exposes it at C</stream>.
-
-One limit to keep in mind, and the reason this is a I<teaching> example: the hub
-lives in C<< $scope->{state} >>, which is in-memory and B<per process>. It is
-shared only within one process on one node. Run more than one process -- multiple
-workers (C<pagi-server --workers N>), or multiple nodes (scaling pods on
-Kubernetes, say) -- and each gets its own ticker and hub: there is no tick shared
-across them, and the C<count> differs between them.
-
-To fan one event source out across every worker and node, publish through an
-external broker instead of an in-memory hub -- such as the
-C<PAGI::Middleware::Channels> distribution with its Redis backend, which keeps the
-same C<subscribe>/C<publish> shape this example hand-rolls. The in-memory pattern
-above is exactly what such a layer implements for the single-process case.
-
-=head2 The easy way, and the right way: deliver events through C<$receive>
-
-The hub above is the easy way, and it works -- but look at how a handler gets a
-tick. It reaches into C<< $scope->{state} >> for the hub and calls
-C<< $hub->next_tick >>. You can multiplex your source against the protocol stream
-right in the handler instead. C<< Future->wait_any >> races them correctly: a
-server must let an application cancel a pending receive without affecting the
-scope (L<PAGI::Spec::Www/"Meaning per scope">), so the receive that loses is
-simply made again next time. When one receive should last the whole loop -- here
-it watches for the client leaving -- race with a small helper that watches both
-sides and cancels neither:
-
-    # resolve as soon as either future is ready -- cancelling neither
-    async sub await_either {
-        my @futures = @_;
-        my $first = Future->new;
-        $_->on_ready(sub { $first->done unless $first->is_ready }) for @futures;
-        await $first;
-        return;
-    }
-
-    # a streaming handler: emit each tick, stop on disconnect
-    my $disconnect = $receive->();
-    while (1) {
-        my $tick_f = $hub->next_tick;
-        await await_either($disconnect, $tick_f);
-        last if $disconnect->is_ready;          # client gone
-        my $tick = $tick_f->get;
-        await $send->({ type => 'http.response.body',
-                        body => qq({"tick":$tick}\n), more => 1 });
-    }
-
-That is F<examples/14-periodic-events>'s C</stream> exactly.
-
-But the B<right> shape is to stop reaching for the source at all, and let your own
-events arrive the way protocol events already do: through C<$receive>. A small
-middleware owns the source and wraps the C<$receive> it hands to the app -- racing
-with the same C<await_either>, so one protocol receive serves every call
-(C<< Future->wait_any >> would be correct too, making a new receive each time):
-
-    # in a middleware that started the ticker on lifespan startup
-    my $protocol_f;
-    my $wrapped_receive = async sub {
-        $protocol_f //= $receive->();           # one outstanding receive, kept alive
-        my $tick_f = $hub->next_tick;
-        await await_either($protocol_f, $tick_f);
-        if ($protocol_f->is_ready) {            # a protocol event arrived
-            my $event = $protocol_f->get;
-            undef $protocol_f;                  # consumed -- fetch a fresh one next time
-            return $event;
-        }
-        return { type => 'tick', count => $tick_f->get };   # a tick, shaped as an event
-    };
-    await $inner_app->($scope, $wrapped_receive, $send);
-
-The runnable, verified version is F<examples/17-event-middleware>.
-
-Now the handler never sees the hub. It does exactly what it already does for every
-other event -- C<await $receive-E<gt>()> and switch on C<type>:
+In F<examples/17-event-middleware> the middleware owns the ticker. This
+lets other layers inside it log or transform ticks alongside protocol
+events. One selector per request keeps a receive and a subscription.
+If both complete together, the wrapper returns one event and saves
+the other for the next call. The handler simply awaits C<$receive>.
 
     my $event = await $receive->();
-    if    ($event->{type} eq 'http.request') { ... }
-    elsif ($event->{type} eq 'tick')         { ... }   # your event, arriving like any other
-
-That indirection earns its keep. Here is B<why it is the right design>, not merely
-a tidier one:
-
-=over 4
-
-=item *
-
-B<It composes -- this is the whole reason.> Because your events ride I<in the
-C<$receive> stream> as ordinary typed events, every other middleware in the stack
-can act on them: log them, rate-limit them, authorize them, transform them, drop
-them, or fold in still more events -- the I<same> wrapping it already does to
-protocol events. A hub in C<state> is a B<side-channel>: it routes around the
-middleware pipeline, so nothing downstream can see it or compose with it. Events
-on C<$receive> are first-class members of that pipeline; method calls on a
-state-stashed object are invisible to it. That is the difference between an event
-source the whole ecosystem can build on and one only its author can use.
-
-=item *
-
-B<The handler is decoupled from the source.> It depends only on the event contract
--- a C<type> and some fields -- never on a concrete hub. Replace the source (an
-in-memory ticker today, a Redis channel tomorrow) and not one line of the handler
-changes. With C<< $hub->next_tick >> wired into the handler, that same swap is a
-rewrite.
-
-=item *
-
-B<One model, not two.> Your events and the server's events are awaited the same
-way and dispatched the same way. There is no second API to learn, no shared-state
-convention to remember, and no decision about I<when> to poll the hub -- the
-handler is always just awaiting the next event.
-
-=item *
-
-B<The source's lifetime lives in one place.> The middleware starts the ticker on
-C<lifespan> startup and tears it down on shutdown, rooted in its own frame (the
-same lifespan-rooting the example uses, moved out of the app). The handler carries
-none of that bookkeeping.
-
-=back
-
-This is not hypothetical: it is precisely what L<PAGI::Middleware::Channels> does.
-Its C<$receive> wrapper is the shape shown above, racing the protocol receive
-against the channel's next message, with the source being a channel backend -- in-memory, or the Redis backend
-from the scaling note when the events must cross processes. So writing your event
-source to B<deliver through C<$receive>> is what lets it drop into that ecosystem:
-the very middleware that fans events across workers can itself be wrapped, in turn,
-by every other middleware in your stack.
+    if    ($event->{type} eq 'http.request')    { ... }
+    elsif ($event->{type} eq 'tick')            { ... }
+    elsif ($event->{type} eq 'http.disconnect') { ... }
 
 =head2 A lifetime footgun: orphaned futures
 

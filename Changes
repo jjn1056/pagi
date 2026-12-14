@@ -3,19 +3,13 @@
 0.003002
 
   [Specification]
-  - Www 0.7: the connection object gains run_until_end($code), required on
-    every http, websocket and sse scope. It runs the work $code returns
-    while the scope is open and cancels it if the scope ends first,
-    resolving with no value; the application sends the ending after it if
-    is_connected (what the work produces stays in a closure). It fails with
-    the work's failure, and when something else cancels the work. A server
-    releases what it held for a call once the call settles, so one
-    long-lived scope can make many calls. "Example:
-    Racing Against Disconnect" becomes "Example: Work That Stops When the
-    Client Leaves", and the Cookbook's race becomes the method.
-    PAGI::Upgrading's 0.6 TO 0.7 section covers it. New example
-    20-streaming-echo streams a request body in and a response body out
-    at once, both inside one run_until_end.
+  - WWW 0.7 requires cancel_on_end on HTTP, SSE and WebSocket connections.
+    The application can stop an idle read and still await the complete
+    middleware send and cleanup. Updated the raw recipes and examples.
+    Empty SSE data dispatches one message and an empty id clears the ID.
+  - Cancelling a pending server receive preserves input. Middleware may
+    already have received an event. Examples keep that receive across
+    ticks and replace it only after consuming its result.
   - Www: an application sends its terminal event only when its work
     finished ("Application Left a Response Incomplete": one that stopped
     because its client left MUST NOT send it, since every intermediary in

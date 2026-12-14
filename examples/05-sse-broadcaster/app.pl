@@ -28,14 +28,11 @@ async sub app {
         { event => 'done', data => 'finished' },
     );
 
-    # Send the events while the client is connected. If it leaves, the work
-    # is cancelled at its next await.
-    await $conn->run_until_end(async sub {
-        for my $msg (@events) {
-            await maybe_sleep(1);
-            await $send->({ type => 'sse.send', %$msg });
-        }
-    });
+    for my $msg (@events) {
+        await $conn->cancel_on_end(sub { maybe_sleep(1) });
+        return unless $conn->is_connected;
+        await $send->({ type => 'sse.send', %$msg });
+    }
 
     # A finite stream ends with sse.close, sent only to a client that is
     # still there: a stream cut short does not claim to be complete.

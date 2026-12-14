@@ -1,32 +1,14 @@
 # 21 – SSE Endings (every way a stream can end)
 
-An event stream ends in one of three ways, and the app tells them apart after
-`$conn->run_until_end`:
-
-- **the feed ran to its end** with the client still there: send `sse.close`;
-- **the scope ended first**: the client left, a server limit fired, the
-  server shut down, or the app gave up itself. `disconnect_reason` says which;
-  nothing more is sent;
-- **the work failed**: the call dies with the error. Let it escape (the server
-  logs it and ends the stream), or catch it, as this example does, to send an
-  error event of your own while the client is still there.
-
-## The pattern
-
-```perl
-await $conn->run_until_end(async sub {
-    while (defined(my $item = await $feed->next)) {
-        await $send->({ type => 'sse.send', data => $item });
-    }
-});
-return unless $conn->is_connected;    # the scope ended: disconnect_reason says why
-await $send->({ type => 'sse.close' });
-```
-
-The example adds a `deadline` of its own (`$conn->abort` ends the scope like
-any other end) and an optional `eval` around the call for the failure case.
+Only the wait for a tick goes inside `cancel_on_end`. On a source
+failure the application sends a friendly `error` event and closes if
+still connected. A failure sending a tick, the error event or the close
+propagates to the caller. There is no recovery send for a transport or
+middleware error. The handler disarms its deadline on every exit.
 
 ## Quick Start
+
+Run from the PAGI root with a WWW 0.7 server. [Handler](app.pl)
 
 Start the server with short limits, so the timeouts happen in seconds:
 
@@ -53,5 +35,5 @@ nothing moving, whichever timer is shorter wins.
 
 ## Spec References
 
-- `run_until_end`, `is_connected`, Standard Disconnect Reasons – `PAGI::Spec::Www`
+- `cancel_on_end`, `is_connected`, Standard Disconnect Reasons – `PAGI::Spec::Www`
 - SSE scope and events – `PAGI::Spec::Www`

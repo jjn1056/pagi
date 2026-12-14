@@ -1,42 +1,21 @@
 # 18 – Bidirectional WebSocket (send and receive at once)
 
-A WebSocket app is **full-duplex**: `$receive` (client → server) and `$send`
-(server → client) are independent, so a handler can do both *at the same time*.
-After accepting the connection this one runs **two concurrent branches**:
+A client message gets an uppercase echo. Type `bye` to stop the timer and send one local Close. A peer Close needs no application reply.
 
-- **incoming** – read client messages and echo them back, uppercased.
-- **outgoing** – push an unsolicited server `tick` every second, with no prompting.
+One `Future::Selector` watches one receive and one timer. Incoming traffic
+leaves the timer running. Ticks leave the receive running, even if middleware
+has taken a message off the wire and is still processing it. Each result
+is consumed once before that source is registered again.
 
-You see the server's ticks interleaved with echoes of whatever you type — both
-directions live at once.
+When both are ready the loop handles input first. A local `bye` or a peer
+Close stops further ticks. One loop awaits every
+send and releases pending waits on exit. Errors reach the caller.
 
-## The pattern
-
-It's the tree-of-futures idea applied to a single connection: the handler node
-**branches** into two children the loop turns concurrently, joined with
-`wait_any`, and run inside `run_until_end` on the connection object, so the
-client leaving cancels both:
-
-```perl
-my $incoming = async sub { ... await $receive->() ... };   # client -> server
-my $outgoing = async sub { ... await $send->(...) ... };   # server -> client
-await $conn->run_until_end(sub { Future->wait_any($incoming->(), $outgoing->()) });
-```
-
-Only the client ends this session, so nothing is sent after the call. A
-session the server ends itself would send its `websocket.close` there, only if
-`$conn->is_connected` (see `20-streaming-echo`, the HTTP twin of this one).
-
-`$send` and `$receive` never block each other: one branch can sit in
-`await $receive->()` while the other is in `await Future::IO->sleep` then
-`$send`. Concurrent sends from both branches are serialized into whole frames by
-the server.
-
-(The app handles only the `websocket` scope and declines `lifespan` by raising —
-the reference server logs one "lifespan not supported, continuing" line and
-proceeds, the canonical idiom for a stateless app. See `PAGI::Spec::Lifespan`.)
+Requires Perl 5.26 or newer and `Future::Selector` 0.05. See the local [cpanfile](cpanfile).
 
 ## Quick Start
+
+Run from the PAGI root with a WWW 0.7 server. [Handler](app.pl)
 
 ```bash
 pagi-server --app examples/18-bidirectional-websocket/app.pl --port 5018
@@ -71,11 +50,9 @@ ws.onmessage = e => console.log(e.data);   // server ticks + your echoes
 ws.onopen    = () => ws.send('hello');
 ```
 
-The `tick` lines keep arriving whether or not you type — that's the outgoing
-branch running concurrently with the incoming one.
+Send `bye` to end the session locally.
 
 ## Spec References
 
 - WebSocket scope and events – `PAGI::Spec::Www`
-- `run_until_end` – `PAGI::Spec::Www`, "Connection Object Interface"
-- Concurrent branches as a tree of futures – `PAGI::EventLoops`
+- Keeping input across ticks – `PAGI::EventLoops`

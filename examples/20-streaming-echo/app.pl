@@ -1,18 +1,7 @@
-use strict;
-use warnings;
-use Future;
+use v5.26;
 use Future::AsyncAwait;
 use Future::IO;
-
-# Streaming in and out at once, over plain HTTP: the client uploads numbers,
-# one per line; the server answers each with the running total and, on its
-# own, sends a progress tick every second. When the upload ends, the ticker
-# stops and the summary goes out.
-#
-# Both directions run inside one run_until_end, joined with wait_any: the
-# upload ending finishes the read branch and wait_any cancels the ticker. If
-# the client leaves, run_until_end cancels both. The summary is the ending,
-# so it goes out after the call, only if the client is still connected.
+use Future::Selector 0.05;
 
 async sub app {
     my ($scope, $receive, $send) = @_;
@@ -27,31 +16,53 @@ async sub app {
 
     my ($total, $count, $buffer) = (0, 0, '');
 
-    # In: read the upload as it arrives; answer each number.
-    my $read = async sub {
-        while (1) {
-            my $event = await $receive->();
-            last if $event->{type} eq 'http.disconnect';
-            $buffer .= $event->{body} // '';
-            while ($buffer =~ s/\A\s*(-?\d+)\s*\n//) {
-                $total += $1;
-                $count++;
-                await $send->({ type => 'http.response.body', body => "got $1, total $total\n", more => 1 });
+    return unless $conn->is_connected;
+
+    my ($input, $tick);
+    my $loop = (async sub {
+        my $selector = Future::Selector->new;
+        my $n = 0;
+        $selector->add(data => 'input', f => $input = $receive->());
+        $selector->add(data => 'tick', f => $tick = Future::IO->sleep(1));
+
+        while ($conn->is_connected) {
+            my %ready = await $selector->select;
+            last unless $conn->is_connected;
+
+            # EOF takes precedence if a timer is ready in the same batch.
+            if ($ready{input}) {
+                my $event = $input->get;
+                return 0 if $event->{type} eq 'http.disconnect';
+                $buffer .= $event->{body} // '';
+                while ($conn->is_connected && $buffer =~ s/\A\s*(-?\d+)\s*\n//) {
+                    my $number = $1;
+                    $total += $number;
+                    ++$count;
+                    await $send->({ type => 'http.response.body', body => "got $number, total $total\n", more => 1 });
+                }
+                last unless $event->{more} && $conn->is_connected;
+                $selector->add(data => 'input', f => $input = $receive->());
             }
-            last unless $event->{more};
+
+            if ($ready{tick} && $conn->is_connected) {
+                ++$n;
+                await $send->({ type => 'http.response.body', body => "tick $n: $count numbers so far\n", more => 1 });
+                last unless $conn->is_connected;
+                $selector->add(data => 'tick', f => $tick = Future::IO->sleep(1));
+            }
         }
-    };
+        return 1;
+    })->();
 
-    # Out: a tick every second, whatever the client is doing.
-    my $tick = async sub {
-        for (my $n = 1; ; $n++) {
-            await Future::IO->sleep(1);
-            await $send->({ type => 'http.response.body', body => "tick $n: $count numbers so far\n", more => 1 });
-        }
-    };
+    # The loop owns both waits. Release them on success, failure or cancellation.
+    $loop->on_ready(sub {
+        $input->cancel if $input && !$input->is_ready;
+        $tick->cancel if $tick && !$tick->is_ready;
+    });
 
-    await $conn->run_until_end(sub { Future->wait_any($read->(), $tick->()) });
-
+    return unless await $loop;
+    # Input may have failed during the last send, before the peer left.
+    $input->get if $input && $input->is_failed;
     unless ($conn->is_connected) {
         warn "running total stopped after $count numbers: " . $conn->disconnect_reason . "\n";
         return;

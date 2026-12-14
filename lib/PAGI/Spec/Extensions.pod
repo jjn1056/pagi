@@ -124,19 +124,16 @@ extension so other servers and applications can interoperate.
 
 =item -
 
-B<Your own asynchronous events> -- a timer firing, a background job finishing, a
-message arriving on an external queue -- require B<no server cooperation and no
-protocol changes>. You model them as L<Future>s and compose them with the
-protocol's events using ordinary Future combinators. This is what makes PAGI's
-model loop-agnostic: a handler can wait on its own event sources alongside
-C<$receive>, and the same code runs under any conforming server.
+B<Your own asynchronous events> such as timers, background jobs and
+messages from a queue require no server cooperation. A handler can
+await these Futures alongside C<$receive> with L<Future::Selector>.
+Keep one outstanding operation per source. When a job finishes, the
+pending receive may already contain an event being processed by
+middleware. Keep it for the next selection.
 
-    use Future;
-
-    # Whichever resolves first wins (the loser is cancelled): the next client
-    # message, or our own event -- a job-completion Future from elsewhere in
-    # the program.
-    my $next = await Future->wait_any( $receive->(), $job_done );
+An application can own the source directly, or middleware can deliver
+its events through C<$receive> when other layers need to see them.
+See L<PAGI::EventLoops/Keeping input across ticks>.
 
 =back
 
