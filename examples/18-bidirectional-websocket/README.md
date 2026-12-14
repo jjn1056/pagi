@@ -15,7 +15,7 @@ Requires Perl 5.26 or newer and `Future::Selector` 0.05. See the local [cpanfile
 
 ## Quick Start
 
-Run from the PAGI root with a WWW 0.7 server. [Handler](app.pl)
+Run the [handler](app.pl) from the PAGI root.
 
 ```bash
 pagi-server --app examples/18-bidirectional-websocket/app.pl --port 5018

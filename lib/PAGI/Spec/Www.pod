@@ -350,9 +350,7 @@ C<websocket>, and C<sse> scope: one object per scope instance (per request,
 per WebSocket session including its handshake, per SSE stream), never shared
 across keep-alive requests or HTTP/2 streams. Every accessor and method in
 this section is REQUIRED; a server that omits any of them is not conforming.
-Frameworks may rely on all of them unconditionally on a scope whose
-C<< $scope->{pagi}{spec_version} >> is C<0.6> or later, and on
-C<cancel_on_end> from C<0.7>.
+For compatibility with older servers, see L<PAGI::Upgrading>.
 
 The object reports two distinct ways a request can end, through B<separate>
 callbacks, so an application never has to disambiguate them:
@@ -560,9 +558,14 @@ as for C<disconnect_future>.
 
 B<C<cancel_on_end($code)>> returns a distinct Future for one operation.
 
-    my $item = await $conn->cancel_on_end(sub { $feed->next_item });
-    return unless $conn->is_connected && defined $item;
-    await $send->({ type => 'sse.send', data => $item });
+    use v5.40;
+    use Future::AsyncAwait;
+
+    async sub send_next ($conn, $send, $feed) {
+        my $item = await $conn->cancel_on_end(sub { $feed->next_item });
+        return unless $conn->is_connected && defined $item;
+        await $send->({ type => 'sse.send', data => $item });
+    }
 
 Give it a factory for work the caller owns and can afford to cancel.
 A plain sub returning a Future and an C<async sub> both work. Do not
@@ -1058,6 +1061,10 @@ to end cleanly from the application's side, and it is an explicit event.
 
 =head3 Example: Basic Connection Check
 
+    use v5.24;
+    use warnings;
+    use Future::AsyncAwait;
+
     async sub handler {
         my ($scope, $receive, $send) = @_;
         my $conn = $scope->{'pagi.connection'};
@@ -1075,6 +1082,10 @@ to end cleanly from the application's side, and it is an explicit event.
     }
 
 =head3 Example: Cleanup on Disconnect vs. Completion
+
+    use v5.24;
+    use warnings;
+    use Future::AsyncAwait;
 
     async sub handler {
         my ($scope, $receive, $send) = @_;
@@ -1105,7 +1116,6 @@ double-unlink.
 
 =head3 Example: Work That Stops When the Client Leaves
 
-These handler bodies use C<use v5.40> and C<use Future::AsyncAwait>.
 Each route supplies its own source, subscription or lookup.
 
 B<Streaming HTTP.> For a GET, borrow a source returning a Future of
@@ -1113,6 +1123,9 @@ bytes, or C<undef> at EOF. Its owner releases it. Awaiting the whole
 send lets a slow client set the pace. A failed send unwinds without
 claiming completion. If declaring trailers, check again after the last
 body send before sending them.
+
+    use v5.40;
+    use Future::AsyncAwait;
 
     async sub stream_bytes ($scope, $send, $source) {
         my $conn = $scope->{'pagi.connection'};
@@ -1133,6 +1146,9 @@ body send before sending them.
 B<Server-sent events.> The handler owns this subscription. A pending
 read stops even on a quiet feed. Await unsubscribe on every exit,
 preserving the first failure if cleanup also fails.
+
+    use v5.40;
+    use Future::AsyncAwait;
 
     async sub stream_events ($scope, $send, $feed) {
         my $conn = $scope->{'pagi.connection'};
@@ -1160,6 +1176,9 @@ B<WebSocket.> A plain echo only needs C<$receive> and C<$send>.
 Here only the optional quote lookup, which returns a Future of text,
 needs interruption. This handler alone decides on local Close.
 
+    use v5.40;
+    use Future::AsyncAwait;
+
     async sub echo ($scope, $receive, $send, $lookup) {
         my $conn = $scope->{'pagi.connection'};
         my $first = await $receive->();
@@ -1184,15 +1203,24 @@ needs interruption. This handler alone decides on local Close.
         }
     }
 
-B<Long poll.> For an owned lookup, return the result directly. If
-the source consumes events, arrange to release an unclaimed event.
+B<Long poll.> The route supplies a callback that returns a Future for
+the next event as bytes. If the source consumes events, arrange to
+release an unclaimed event.
 
-    async sub long_poll_handler {
-        my ($scope, $receive, $send) = @_;
+    use v5.40;
+    use Future::AsyncAwait;
+
+    async sub long_poll_handler ($scope, $send, $wait_for_event) {
         my $conn = $scope->{'pagi.connection'};
-        my $event = await $conn->cancel_on_end(sub { wait_for_event() });
+        my $event = await $conn->cancel_on_end($wait_for_event);
         return unless $conn->is_connected;
-        await send_response($send, $event);
+
+        await $send->({
+            type => 'http.response.start', status => 200,
+            headers => [['content-type', 'application/octet-stream']],
+        });
+        return unless $conn->is_connected;
+        await $send->({ type => 'http.response.body', body => $event, more => 0 });
     }
 
 For a heartbeat and a send wrapper see
@@ -2091,8 +2119,7 @@ depend on them.
 
 =head3 Sends Are Sequential
 
-On a scope whose C<< $scope->{pagi}{spec_version} >> is C<0.7> or later, an
-application MAY issue a C<$send> before an earlier send on the same scope has
+An application MAY issue a C<$send> before an earlier send on the same scope has
 resolved, so concurrent producers -- a WebSocket handler's replies and its
 broadcasts, an SSE stream's events and a timer's -- need not queue their sends
 themselves. A server MUST accept such a send and MUST process a scope's sends
@@ -2123,11 +2150,6 @@ that cancels a pending send's Future (which L<PAGI::Spec> advises against)
 does not stall the sends behind it: they proceed as if the cancelled send had
 settled, and whether the cancelled send's own output is delivered is
 unspecified.
-
-Under an earlier version an application B<must not> issue a new C<$send>
-before the previous send's Future has resolved; the effect of overlapping
-sends is unspecified, and an application with concurrent producers
-serializes them itself.
 
 =head3 Disconnected Client - sending after disconnect
 
@@ -3119,7 +3141,7 @@ norm and tolerate its absence per the contract above.
 
 B<C<buffered_amount()>> -- Returns the number of bytes queued for the client but
 not yet written to the network, as an integer; C<0> when the send buffer is
-fully drained. On a 0.7 scope it includes the output of every send the server
+fully drained. It includes the output of every send the server
 has accepted and not yet written, including sends still waiting behind
 earlier ones (see L</Sends Are Sequential>); for a C<file> or C<fh> body, it
 includes the bytes the server has read from it and not yet written. This is a synchronous, non-blocking, non-destructive read -- it

@@ -6,22 +6,17 @@ PAGI::Cookbook - worked, runnable recipes for the PAGI protocol
 
 =head1 DESCRIPTION
 
-A gallery of complete recipes for "how do I do X in PAGI?". Where
-L<PAGI::Tutorial> teaches the protocol as a linear path, the cookbook is for
-dipping in: each recipe is a self-contained application you can read top to
-bottom and run.
-
-Every recipe is B<raw PAGI> -- a single C<async sub> over C<$scope>,
-C<$receive>, and C<$send>, with no helper modules -- so what you see is the
-protocol itself, not a framework on top of it. Each one corresponds to a
-runnable application under the distribution's F<examples/> directory.
+Each recipe shows how to use C<$scope>, C<$receive> and C<$send> directly.
+You can save an application as F<app.pl> or use an individual helper in
+your own handler. See F<examples/> for runnable applications and
+L<PAGI::Tutorial> for a step-by-step introduction.
 
 =head2 The shape of an application
 
 A PAGI application is a file that returns an C<async sub>. Here is the smallest
 complete one, in full:
 
-    use strict;
+    use v5.24;
     use warnings;
     use Future::AsyncAwait;
 
@@ -41,19 +36,17 @@ complete one, in full:
         });
     };
 
-    $app;   # the server loads this file and uses the returned coderef
+    $app;
 
-That is the complete F<examples/01-hello-http> application. The recipes below
-show the C<async sub> for each scenario; wrap any of them in the same header and
-trailing C<$app;> to get a runnable file. Recipes that sleep also need
-C<use Future::IO;>, and a couple need C<use Encode;> -- noted where relevant.
+The last line returns the application to the server. Where a recipe uses
+an application-specific function such as C<subscribe_to_feed>, supply it
+from your own code.
 
 =head2 Running a recipe
 
-You need a PAGI server; these instructions use C<pagi-server> from the
-C<PAGI-Server> distribution, but any conforming server works:
+To run the file you saved with C<pagi-server> from C<PAGI-Server>, use
 
-    pagi-server --app examples/05-sse-broadcaster/app.pl --port 5000
+    pagi-server --app app.pl --port 5000
 
 =head1 START HERE: A FRAMEWORK ON PAGI
 
@@ -64,6 +57,11 @@ protocol and a real web framework. F<examples/mini-framework> defines C<Nano> --
 routing, path parameters, and genuinely non-blocking async dispatch -- in about
 fifty lines of plain Perl, and an application that uses it never touches the
 protocol at all:
+
+    use v5.24;
+    use warnings;
+    use Future::AsyncAwait;
+    use Future::IO;
 
     my $app = Nano->new;
 
@@ -105,6 +103,10 @@ I<Example: F<examples/03-request-body>>
 The request body arrives as a stream of C<http.request> events. Keep calling
 C<$receive> until one has C<< more >> false, accumulating as you go:
 
+    use v5.24;
+    use warnings;
+    use Future::AsyncAwait;
+
     my $app = async sub {
         my ($scope, $receive, $send) = @_;
         die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'http';
@@ -127,18 +129,25 @@ C<$receive> until one has C<< more >> false, accumulating as you go:
         await $send->({ type => 'http.response.body', body => $message, more => 0 });
     };
 
+    $app;
+
 The body bytes are raw and undecoded; the application decides how to interpret
 them. Even when you do not need the body, drain it before responding.
 
 =head2 Streaming a response
 
-I<Example: F<examples/02-streaming-response>> (needs C<use Future::IO;>)
+I<Example: F<examples/02-streaming-response>>
 
 To stream, send several C<http.response.body> events with C<< more => 1 >> and a
 final one with C<< more => 0 >>. Declaring C<< trailers => 1 >> on the start
 event lets you finish with an C<http.response.trailers> event. Cancel only a pending
 timer. The application awaits every send, including middleware work. Check
 the connection again before each part of the ending.
+
+    use v5.24;
+    use warnings;
+    use Future::AsyncAwait;
+    use Future::IO;
 
     my $app = async sub {
         my ($scope, $receive, $send) = @_;
@@ -166,13 +175,20 @@ the connection again before each part of the ending.
         });
     };
 
+    $app;
+
 =head2 UTF-8 round trips
 
-I<Example: F<examples/12-utf8>> (needs C<use Encode qw(decode_utf8 encode_utf8);>)
+I<Example: F<examples/12-utf8>>
 
 PAGI is precise about where text is decoded for you and where you get raw bytes.
 This complete handler echoes a C<?text=...> query parameter back with a
 character count:
+
+    use v5.24;
+    use warnings;
+    use Future::AsyncAwait;
+    use Encode qw(decode_utf8 encode_utf8);
 
     my $app = async sub {
         my ($scope, $receive, $send) = @_;
@@ -201,6 +217,8 @@ character count:
         await $send->({ type => 'http.response.body', body => $bytes, more => 0 });
     };
 
+    $app;
+
 The full example wraps this in an HTML page that also exercises the path and a
 form body. See the UTF-8 sections of L<PAGI::Spec::Www> and L<PAGI> for the
 complete rules.
@@ -212,10 +230,15 @@ F<examples/04-websocket-echo>. A quiet HTTP or SSE feed needs a way to wake
 a pending read without consuming an input event. Use the connection on
 the scope for one wait you own.
 
-    my $conn = $scope->{'pagi.connection'};
-    my $event = await $conn->cancel_on_end(sub { $feed->next_item });
-    return unless $conn->is_connected && defined $event;
-    await $send->({ type => 'sse.send', data => $event });
+    use v5.40;
+    use Future::AsyncAwait;
+
+    async sub send_next ($scope, $send, $feed) {
+        my $conn = $scope->{'pagi.connection'};
+        my $event = await $conn->cancel_on_end(sub { $feed->next_item });
+        return unless $conn->is_connected && defined $event;
+        await $send->({ type => 'sse.send', data => $event });
+    }
 
 If the read consumed an item just as the connection ended, its owner
 decides how to release or acknowledge it. For a subscription, await
@@ -225,21 +248,32 @@ L<PAGI::Spec::Www/"Example: Work That Stops When the Client Leaves">.
 
 For a heartbeat after the HTTP start, only the interval is disposable.
 
-    while ($conn->is_connected) {
-        await $send->({ type => 'http.response.body', body => "ping\n", more => 1 });
-        await $conn->cancel_on_end(sub { Future::IO->sleep(15) });
+    use v5.40;
+    use Future::AsyncAwait;
+    use Future::IO;
+
+    async sub heartbeat ($conn, $send) {
+        while ($conn->is_connected) {
+            await $send->({ type => 'http.response.body', body => "ping\n", more => 1 });
+            await $conn->cancel_on_end(sub { Future::IO->sleep(15) });
+        }
     }
 
 A bare server send may discard output. The wrapper below can still fail
 after the tab closes. Await the wrapper directly so the application sees
 that failure. Give required work its own timeout.
 
-    my $wrapped = async sub {
-        my ($event) = @_;
-        await $send->($event);
-        await $audit->record($event);
-    };
-    await $app->($scope, $receive, $wrapped);
+    use v5.40;
+    use Future::AsyncAwait;
+
+    async sub send_with_audit ($app, $audit, $scope, $receive, $send) {
+        my $wrapped = async sub {
+            my ($event) = @_;
+            await $send->($event);
+            await $audit->record($event);
+        };
+        await $app->($scope, $receive, $wrapped);
+    }
 
 For ordinary input, use C<< await $receive->() >>. If a timer fires while
 receive middleware is auditing a message, the server may already have
@@ -249,12 +283,17 @@ message.
 F<examples/14-periodic-events> has already drained the HTTP request.
 Only the next tick is disposable. The worker keeps running both timers.
 
-    while ($conn->is_connected) {
-        my $tick = await $conn->cancel_on_end(sub { $hub->next_tick });
-        last unless $conn->is_connected;
-        await $send->({
-            type => 'http.response.body', body => qq({"tick":$tick}\n), more => 1,
-        });
+    use v5.40;
+    use Future::AsyncAwait;
+
+    async sub send_ticks ($conn, $send, $hub) {
+        while ($conn->is_connected) {
+            my $tick = await $conn->cancel_on_end(sub { $hub->next_tick });
+            last unless $conn->is_connected;
+            await $send->({
+                type => 'http.response.body', body => qq({"tick":$tick}\n), more => 1,
+            });
+        }
     }
 
 When both input and ticks still matter, use one L<Future::Selector>
@@ -300,6 +339,10 @@ sending C<websocket.send>, until C<websocket.disconnect>. If the client leaves
 during the handshake, the first event is C<websocket.disconnect> instead, and
 there is nothing to accept. Unlike HTTP, one scope spans the whole connection:
 
+    use v5.24;
+    use warnings;
+    use Future::AsyncAwait;
+
     my $app = async sub {
         my ($scope, $receive, $send) = @_;
         die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'websocket';
@@ -324,11 +367,16 @@ there is nothing to accept. Unlike HTTP, one scope spans the whole connection:
         }
     };
 
+    $app;
+
 =head2 Rejecting a handshake with an HTTP response
 
-To reject a handshake -- a C<401> with a C<WWW-Authenticate> header, a C<429>,
-a redirect -- send an ordinary C<http.response.start> + C<http.response.body>
-pair instead of C<websocket.accept> (sub-spec 0.6):
+To reject a handshake, send C<http.response.start> and C<http.response.body>
+and return. This example sends a C<401> with a C<WWW-Authenticate> header.
+
+    use v5.24;
+    use warnings;
+    use Future::AsyncAwait;
 
     my $app = async sub {
         my ($scope, $receive, $send) = @_;
@@ -350,6 +398,8 @@ pair instead of C<websocket.accept> (sub-spec 0.6):
         # ... normal session ...
     };
 
+    $app;
+
 These events are valid only before C<websocket.accept>: the server writes the
 HTTP response and, on HTTP/1.1, closes the connection (on HTTP/2 the stream
 ends and the connection is unaffected), so the WebSocket never opens. See
@@ -359,11 +409,16 @@ L<PAGI::Spec::Www/"Refusing the handshake">.
 
 =head2 Broadcasting events
 
-I<Example: F<examples/05-sse-broadcaster>> (needs C<use Future::IO;>)
+I<Example: F<examples/05-sse-broadcaster>>
 
 For a finite stream, cancel the interval when the client leaves. Await
 the event separately. See F<examples/21-sse-endings> for a quiet source,
 a deadline and the difference between a failed read and a failed send.
+
+    use v5.24;
+    use warnings;
+    use Future::AsyncAwait;
+    use Future::IO;
 
     my $app = async sub {
         my ($scope, $receive, $send) = @_;
@@ -385,6 +440,8 @@ a deadline and the difference between a failed read and a failed send.
         await $send->({ type => 'sse.close' }) if $conn->is_connected;
     };
 
+    $app;
+
 Using C<< Future::IO->sleep >> rather than C<sleep> keeps the handler
 non-blocking and loop-agnostic.
 
@@ -396,12 +453,11 @@ server flushes buffered events, writes the end-of-stream marker, and closes.
 It takes effect immediately -- before the handler returns -- so a helper deep
 in the call stack can stop the stream in place, and you can attach a
 server-side C<reason> for your logs and metrics. The C<reason> is never sent
-to the client (SSE has no close frame):
+to the client (SSE has no close frame).
 
-    for my $msg (@events) {
-        await $send->({ type => 'sse.send', %$msg });
-    }
-    await $send->({ type => 'sse.close' });
+    use v5.24;
+    use warnings;
+    use Future::AsyncAwait;
 
     async sub stream_until_done {
         my ($conn, $send, $source) = @_;
@@ -432,6 +488,10 @@ for the server side only.
 Because the close is an event on C<$send>, middleware can observe it. Wrap
 C<$send> to fan close reasons out to metrics or tracing without touching the
 application:
+
+    use v5.24;
+    use warnings;
+    use Future::AsyncAwait;
 
     sub observe_sse_closes {
         my ($app) = @_;
@@ -469,6 +529,10 @@ it, so guard for C<undef>. The first use is B<conflation> -- on a high-frequency
 feed, skip an update when the client is already behind, because it will get the
 next, fresher one. A sparse-but-current feed beats a dense-but-lagging one:
 
+    use v5.24;
+    use warnings;
+    use Future::AsyncAwait;
+
     my $app = async sub {
         my ($scope, $receive, $send) = @_;
         die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'websocket';
@@ -496,6 +560,8 @@ next, fresher one. A sparse-but-current feed beats a dense-but-lagging one:
             if $conn->is_connected;
     };
 
+    $app;
+
 C<buffered_amount> is a synchronous, non-blocking read; C<high_water_mark> and
 C<low_water_mark> report the band at which the server engages and releases
 backpressure.
@@ -509,6 +575,10 @@ self-pace by awaiting C<$send>. For that the handle offers two edge-triggered
 callbacks: C<on_high_water> fires once when the buffer crosses up to the high
 mark, and C<on_drain> fires once when it falls back below the low mark. Use them
 to pause and resume the source:
+
+    use v5.24;
+    use warnings;
+    use Future::AsyncAwait;
 
     my $app = async sub {
         my ($scope, $receive, $send) = @_;
@@ -547,6 +617,8 @@ to pause and resume the source:
         die $cleanup_error unless $released;
     };
 
+    $app;
+
 Here the subscription buffers incoming updates in a bounded queue.
 C<next_event> returns a Future for the next update, or C<undef> at EOF.
 Only the wait for an update can be interrupted. Await each send before
@@ -572,6 +644,10 @@ I<Example: F<examples/06-lifespan-state>>
 The C<lifespan> scope runs once per process, around startup and shutdown. Reply
 to each event, and use it to build state that later requests read from
 C<< $scope->{state} >>. This complete app handles both scope types:
+
+    use v5.24;
+    use warnings;
+    use Future::AsyncAwait;
 
     my $app = async sub {
         my ($scope, $receive, $send) = @_;
@@ -609,6 +685,8 @@ C<< $scope->{state} >>. This complete app handles both scope types:
         });
         await $send->({ type => 'http.response.body', body => "$greeting via shared state", more => 0 });
     };
+
+    $app;
 
 Not every server or run drives lifespan, so an app should still work when the
 startup event never arrives (hence the C<// {}> and C<// 'Hello'> fallbacks).
@@ -663,6 +741,10 @@ Servers advertise optional capabilities in C<< $scope->{extensions} >>; always
 check for one before using it. C<fullflush> pushes buffered bytes to the client
 immediately:
 
+    use v5.24;
+    use warnings;
+    use Future::AsyncAwait;
+
     my $app = async sub {
         my ($scope, $receive, $send) = @_;
         die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'http';
@@ -683,6 +765,8 @@ immediately:
         }
     };
 
+    $app;
+
 The extension mechanism is described in L<PAGI::Spec::Extensions>.
 
 =head2 Inspecting the TLS connection
@@ -692,6 +776,10 @@ I<Example: F<examples/08-tls-introspection>>
 When the connection is over TLS and the server supports the extension,
 C<< $scope->{extensions}{tls} >> carries the connection's security metadata; the
 key is absent for cleartext connections:
+
+    use v5.24;
+    use warnings;
+    use Future::AsyncAwait;
 
     my $app = async sub {
         my ($scope, $receive, $send) = @_;
@@ -710,6 +798,8 @@ key is absent for cleartext connections:
         });
         await $send->({ type => 'http.response.body', body => $body, more => 0 });
     };
+
+    $app;
 
 The full example pretty-prints more fields (cipher suite, certificate chain) as
 JSON. See L<PAGI::Spec::Tls> for the complete set.
@@ -740,6 +830,10 @@ the event it is handed -- the application may send the same header list for
 every response -- so it sends a new event with what it changed (see
 L<PAGI::Spec/Middleware>):
 
+  use v5.24;
+  use warnings;
+  use Future::AsyncAwait;
+
   sub with_powered_by {
       my ($app) = @_;
       return async sub {
@@ -764,6 +858,10 @@ Scope edits travel only inward: a key an inner layer adds never reaches the
 layers outside it. To hear back from inner layers, an outer layer seeds a
 reference before calling inward, and reads it after:
 
+  use v5.24;
+  use warnings;
+  use Future::AsyncAwait;
+
   sub with_handler_log {
       my ($app) = @_;
       return async sub {
@@ -776,8 +874,8 @@ reference before calling inward, and reads it after:
       };
   }
 
-  # Any layer or handler further in -- its scope is a clone, but the
-  # reference is the same hash:
+An inner handler can record its name in the shared hash.
+
   $scope->{'myapp.report'}{handler} = 'list_users' if $scope->{'myapp.report'};
 
 See L<PAGI::Building/Sharing state across layers>.

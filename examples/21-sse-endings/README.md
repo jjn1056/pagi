@@ -8,7 +8,7 @@ middleware error. The handler disarms its deadline on every exit.
 
 ## Quick Start
 
-Run from the PAGI root with a WWW 0.7 server. [Handler](app.pl)
+Run the [handler](app.pl) from the PAGI root.
 
 Start the server with short limits, so the timeouts happen in seconds:
 

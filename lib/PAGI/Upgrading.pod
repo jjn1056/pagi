@@ -25,15 +25,26 @@ broadcasts, an SSE stream's events and a timer's -- may each C<await $send>
 without a queue between them: the server delivers each send whole, in the
 order they were called, and a C<websocket.close>, C<sse.close> or final body
 issued behind pending sends takes effect after them. Under 0.6 or earlier,
-keep serializing the sends yourself.
+wait for each send to finish before issuing the next. Those versions
+leave the effect of overlapping sends unspecified.
 
 Use the connection to stop a disposable read or timer when the scope
-ends. The source returns a Future. A result can arrive even as the
-connection closes, so check the connection again before sending.
+ends. After starting an HTTP response, read one chunk at a time until
+the source returns a Future that resolves to C<undef>. A result can
+arrive even as the connection closes, so check again before sending.
 
-    my $chunk = await $conn->cancel_on_end(sub { $source->next_chunk });
-    return unless $conn->is_connected && defined $chunk;
-    await $send->({ type => 'http.response.body', body => $chunk, more => 1 });
+    use v5.40;
+    use Future::AsyncAwait;
+
+    async sub stream_body ($conn, $send, $source) {
+        while ($conn->is_connected) {
+            my $chunk = await $conn->cancel_on_end(sub { $source->next_chunk });
+            last unless $conn->is_connected && defined $chunk;
+            await $send->({ type => 'http.response.body', body => $chunk, more => 1 });
+        }
+        await $send->({ type => 'http.response.body', body => '', more => 0 })
+            if $conn->is_connected;
+    }
 
 Await the full send and required cleanup outside the read. Finish a
 live response once at EOF. A disconnect alone never justifies a second
@@ -123,13 +134,29 @@ the connection's dedicated signal. Leave any pending input with its
 reader. Cancelling a wrapped receive could lose an event that middleware
 has already obtained.
 
-    my $conn   = $scope->{'pagi.connection'};
-    my $lookup = $quota->lookup($scope);
-    await Future->wait_any($lookup, $conn->disconnect_future);
-    return unless $conn->is_connected;
+    use v5.40;
+    use Future;
+    use Future::AsyncAwait;
 
-On a 0.7 scope, use C<< await $conn->cancel_on_end(sub {
-$quota->lookup($scope) }) >> for a disposable lookup.
+    async sub lookup_quota ($scope, $quota) {
+        my $conn   = $scope->{'pagi.connection'};
+        my $lookup = $quota->lookup($scope);
+        await Future->wait_any($lookup, $conn->disconnect_future);
+        return unless $conn->is_connected;
+        return $lookup->get;
+    }
+
+With 0.7 the connection manages the disposable lookup directly.
+
+    use v5.40;
+    use Future::AsyncAwait;
+
+    async sub lookup_quota ($scope, $quota) {
+        my $conn = $scope->{'pagi.connection'};
+        my $result = await $conn->cancel_on_end(sub { $quota->lookup($scope) });
+        return unless $conn->is_connected;
+        return $result;
+    }
 
 C<disconnect_future> returns a fresh Future on every call. Cancelling it
 leaves other observers alone. Register C<on_complete> and

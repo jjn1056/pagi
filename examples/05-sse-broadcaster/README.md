@@ -10,7 +10,7 @@ Streams `text/event-stream` data by emitting:
 
 ## Quick Start
 
-Run from the PAGI root with a WWW 0.7 server. [Handler](app.pl)
+Run the [handler](app.pl) from the PAGI root.
 
 **1. Start the server:**
 

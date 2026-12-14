@@ -3,9 +3,7 @@ use strict;
 use warnings;
 use Test2::V0;
 
-# Runs PAGI::Cookbook's "Broadcasting events" recipe as published: the code
-# block is taken from the POD, not copied here, so the test fails if the
-# recipe does.
+# Load the recipes as published, including their imports and final coderef.
 
 BEGIN {
     eval { require Future::IO; require IO::Async::Loop; 1 }
@@ -13,7 +11,7 @@ BEGIN {
 }
 
 use FindBin;
-use Future::AsyncAwait;
+use Future;
 use IO::Async::Loop;
 use Future::IO::Impl::IOAsync;
 
@@ -47,9 +45,11 @@ sub recipe {
     my $pod = do { local $/; <$fh> };
     my ($section) = $pod =~ /^=head2 \Q$heading\E\n(.*?)^=head/ms
         or die "no '$heading' section";
-    my ($code) = $section =~ /^(    my \$app = async sub \{.*?^    \};)$/ms
-        or die "no 'my \$app = async sub' block in '$heading'";
-    my $app = eval "use Future::AsyncAwait; use Future::IO; $code; \$app" or die $@;
+    my ($code) = $section =~ /^(    use .*?^    \$app;)/ms
+        or die "no complete application in '$heading'";
+    my $app = eval $code;
+    die "$heading: $@" if $@;
+    die "$heading did not return an application" unless ref $app eq 'CODE';
     return $app;
 }
 
@@ -62,7 +62,7 @@ subtest 'Broadcasting events: a client that stays gets every event and the close
     my $receive = sub { @receives ? Future->done(shift @receives) : $loop->new_future };
     my $conn = bless {}, 'Local::Subscriber';
     my @sent;
-    my $send = async sub { push @sent, $_[0] };
+    my $send = sub { push @sent, $_[0]; return Future->done };
 
     $loop->await($app->({ type => 'sse', 'pagi.connection' => $conn }, $receive, $send));
 
@@ -82,11 +82,12 @@ subtest 'Broadcasting events: a client that leaves gets no more events and no cl
     my $receive = sub { @receives ? Future->done(shift @receives) : $gone };
     my $conn = bless {}, 'Local::Subscriber';
     my @sent;
-    my $send = async sub {
+    my $send = sub {
         push @sent, $_[0];
         $conn->{gone} = 1 if $_[0]{type} eq 'sse.send';
         $gone->done({ type => 'sse.disconnect', reason => 'client_closed' })
             if $_[0]{type} eq 'sse.send' && !$gone->is_ready;
+        return Future->done;
     };
 
     $loop->await($app->({ type => 'sse', 'pagi.connection' => $conn }, $receive, $send));

@@ -54,10 +54,18 @@ Parts 1 and 2 are what most applications need; parts 3 and 4 build on them.
 
 Look at the application contract and notice what is I<not> there:
 
-    async sub {
+    use v5.24;
+    use warnings;
+    use Future::AsyncAwait;
+
+    my $app = async sub {
         my ($scope, $receive, $send) = @_;
-        ...
-    }
+        die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'http';
+        await $send->({ type => 'http.response.start', status => 200, headers => [] });
+        await $send->({ type => 'http.response.body', body => "Hello\n", more => 0 });
+    };
+
+    $app;
 
 There is no loop object, no reactor, no C<run> to call. The signature names
 C<$scope>, C<$receive>, and C<$send>, and that is all. Everything else is
@@ -124,6 +132,8 @@ any loop. A handler written against Future::IO runs under any server whose
 deployment has wired a Future::IO backend (see L</Who wires the Future::IO
 backend> below), so it stays portable across servers and loops.
 
+    use v5.24;
+    use warnings;
     use Future::AsyncAwait;
     use Future::IO;
 
@@ -145,7 +155,7 @@ backend> below), so it stays portable across servers and loops.
         });
     };
 
-Write your handlers this way unless you have a specific reason not to.
+    $app;
 
 =head2 Who wires the Future::IO backend
 
@@ -168,14 +178,19 @@ Future::IO-to-IO::Async backend is configured B<automatically> (when Future::IO 
 installed), before your app loads -- so the app carries no wiring line at all:
 
     # app.pl
+    use v5.24;
+    use warnings;
     use Future::AsyncAwait;
-    use Future::IO;                  # and NO `use Future::IO::Impl::IOAsync`
+    use Future::IO;
 
     my $app = async sub {
         my ($scope, $receive, $send) = @_;
+        die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'http';
         await Future::IO->sleep(1);  # ticks; the server already wired the backend
-        ...
+        await $send->({ type => 'http.response.start', status => 200, headers => [] });
+        await $send->({ type => 'http.response.body', body => "Hello\n", more => 0 });
     };
+
     $app;
 
 and run it with nothing special:
@@ -187,22 +202,16 @@ and run it with nothing special:
 B<You wire it yourself.> When you embed a server in your own program -- so you own
 the loop -- B<you> select the backend, by loading a Future::IO implementation
 B<before> any Future::IO-based library. For an IO::Async loop that backend is
-L<Future::IO::Impl::IOAsync>:
+L<Future::IO::Impl::IOAsync>. This server loads the same F<app.pl> shown above.
 
     # server.pl -- you own the loop, so you wire the backend
-    use Future::AsyncAwait;
+    use v5.24;
+    use warnings;
     use IO::Async::Loop;
-    use Future::IO;                  # the loop-neutral interface your handler calls
-    use Future::IO::Impl::IOAsync;   # select its backend -- before any library below
-    use Async::Redis;                # a Future::IO-based library (now uses that backend)
+    use Future::IO::Impl::IOAsync;   # select the backend before loading the app
     use PAGI::Server;
 
-    my $app = async sub {
-        my ($scope, $receive, $send) = @_;
-        await Future::IO->sleep(1);  # resolves on the loop created below
-        ...
-    };
-
+    my $app    = do './app.pl' or die $@ || $!;
     my $loop   = IO::Async::Loop->new;
     my $server = PAGI::Server->new(app => $app, port => 5000);
     $loop->add($server);
@@ -238,6 +247,8 @@ C<< IO::Async::Loop->new >> returns the already-running loop (a cached singleton
 not a fresh one. So you add a client to the loop that is already turning and
 C<await> it:
 
+    use v5.24;
+    use warnings;
     use Future::AsyncAwait;
     use IO::Async::Loop;
     use Net::Async::HTTP;
@@ -260,6 +271,8 @@ C<await> it:
         });
         await $send->({ type => 'http.response.body', body => $res->content });
     };
+
+    $app;
 
 And the coupling is gentler than "you named a loop" makes it sound, because
 B<IO::Async is itself a kind of super-loop>: it ships adapter loops
@@ -340,32 +353,54 @@ Register each Future once. Keep it in the selector until you consume
 its result. Repeatedly attaching callbacks to a pending receive on
 each tick can leave thousands of callbacks waiting for a single message.
 
+After accepting a WebSocket, pass this helper a callback that returns
+a Future for each incoming message.
+
+    use v5.26;
+    use warnings;
+    use Future::AsyncAwait;
+    use Future::IO;
     use Future::Selector 0.05;
 
-    my $selector = Future::Selector->new;
-    $selector->add(data => 'input', f => $receive->());
-    $selector->add(data => 'tick',  f => Future::IO->sleep(1));
+    async sub read_with_ticks {
+        my ($conn, $receive, $send, $handle_message) = @_;
+        my ($input, $tick);
+        my $loop = (async sub {
+            my $selector = Future::Selector->new;
+            $selector->add(data => 'input', f => $input = $receive->());
+            $selector->add(data => 'tick',  f => $tick = Future::IO->sleep(1));
 
-    while ($conn->is_connected) {
-        my %ready = await $selector->select;
-        if (my $input = $ready{input}) {
-            my $event = $input->get;
-            last if $event->{type} eq 'websocket.disconnect';
-            await handle_message($event);
-            last unless $conn->is_connected;
-            $selector->add(data => 'input', f => $receive->());
-        }
-        if ($ready{tick} && $conn->is_connected) {
-            await $send->({ type => 'websocket.send', text => 'tick' });
-            last unless $conn->is_connected;
-            $selector->add(data => 'tick', f => Future::IO->sleep(1));
-        }
+            while ($conn->is_connected) {
+                my %ready = await $selector->select;
+                last unless $conn->is_connected;
+                if ($ready{input}) {
+                    my $event = $input->get;
+                    last if $event->{type} eq 'websocket.disconnect';
+                    await $handle_message->($event);
+                    last unless $conn->is_connected;
+                    $selector->add(data => 'input', f => $input = $receive->());
+                }
+                if ($ready{tick}) {
+                    await $send->({ type => 'websocket.send', text => 'tick' });
+                    last unless $conn->is_connected;
+                    $selector->add(data => 'tick', f => $tick = Future::IO->sleep(1));
+                }
+            }
+        })->();
+
+        $loop->on_ready(sub {
+            $input->cancel if $input && !$input->is_ready;
+            $tick->cancel if $tick && !$tick->is_ready;
+        });
+        await $loop;
+        $input->get if $input && $input->is_failed;
     }
 
-This excerpt shows the selection step. Use a distinct key for each
-source and check both keys. One selection can return several pairs.
-A failed source fails the selection. A cancelled source is ignored,
-so cancellation alone cannot wake a selector waiting for input.
+Use a distinct key for each source and check both keys. One selection
+can return several pairs. A failed source fails the selection. A
+cancelled source is ignored, so cancellation alone cannot wake a
+selector waiting for input. The final C<get> propagates a receive
+failure even if the peer left while the last send was pending.
 
 F<examples/18-bidirectional-websocket> and F<examples/20-streaming-echo>
 keep references to the two waits and cancel outstanding operations when
@@ -373,9 +408,6 @@ the loop finishes, even on failure. They give input priority so a local
 Close or HTTP EOF stops ticks immediately. One loop awaits each send
 directly. A send already in progress can still finish or fail while
 the peer is gone. Await required cleanup directly as well.
-
-The selector examples require Perl 5.26 or newer and L<Future::Selector>
-0.05. Ordinary PAGI applications can still use Perl 5.24.
 
 =head2 A periodic source, rooted in lifespan
 
@@ -391,6 +423,10 @@ shared, but the top-level keys are private to each copy. So store one object and
 reach it through that shared reference; never reassign a top-level C<state> key
 and expect other scopes to see it (see L<PAGI::Spec::Lifespan/Lifespan State>).
 The hub owns its waiter list and only ever mutates it in place:
+
+    use v5.24;
+    use warnings;
+    use Future;
 
     package TickHub {
         sub new       { bless { count => 0, waiters => [] }, shift }
@@ -425,13 +461,20 @@ In F<examples/14-periodic-events> the application subscribes directly.
 The C</stream> route has drained the HTTP request body. While waiting for
 the next tick it only needs to know whether the client is still there.
 
-    my $conn = $scope->{'pagi.connection'};
-    while ($conn->is_connected) {
-        my $tick = await $conn->cancel_on_end(sub { $hub->next_tick });
-        last unless $conn->is_connected;
-        await $send->({
-            type => 'http.response.body', body => qq({"tick":$tick}\n), more => 1,
-        });
+    use v5.26;
+    use warnings;
+    use Future::AsyncAwait;
+
+    async sub send_ticks {
+        my ($scope, $send, $hub) = @_;
+        my $conn = $scope->{'pagi.connection'};
+        while ($conn->is_connected) {
+            my $tick = await $conn->cancel_on_end(sub { $hub->next_tick });
+            last unless $conn->is_connected;
+            await $send->({
+                type => 'http.response.body', body => qq({"tick":$tick}\n), more => 1,
+            });
+        }
     }
 
 Disconnect cancels this subscriber's wait. The worker continues to
@@ -441,12 +484,25 @@ In F<examples/17-event-middleware> the middleware owns the ticker. This
 lets other layers inside it log or transform ticks alongside protocol
 events. One selector per request keeps a receive and a subscription.
 If both complete together, the wrapper returns one event and saves
-the other for the next call. The handler simply awaits C<$receive>.
+the other for the next call. Once the HTTP response has started, the
+handler can read ticks and protocol events from the same C<$receive>.
 
-    my $event = await $receive->();
-    if    ($event->{type} eq 'http.request')    { ... }
-    elsif ($event->{type} eq 'tick')            { ... }
-    elsif ($event->{type} eq 'http.disconnect') { ... }
+    use v5.26;
+    use warnings;
+    use Future::AsyncAwait;
+
+    async sub forward_ticks {
+        my ($receive, $send) = @_;
+        while (1) {
+            my $event = await $receive->();
+            last if $event->{type} eq 'http.disconnect';
+            next unless $event->{type} eq 'tick';
+            await $send->({
+                type => 'http.response.body',
+                body => qq({"tick":$event->{count}}\n), more => 1,
+            });
+        }
+    }
 
 =head2 A lifetime footgun: orphaned futures
 
@@ -495,10 +551,13 @@ its own loop, and you want a PAGI::Server to share it. PAGI::Server is an
 C<IO::Async::Notifier>, so you add it to your loop, start listening, and run your
 own loop:
 
+    use v5.24;
+    use warnings;
     use IO::Async::Loop;
-    use Future::IO::Impl::IOAsync;   # we embed, so WE wire the Future::IO backend
+    use Future::IO::Impl::IOAsync;
     use PAGI::Server;
 
+    my $app = do './app.pl' or die $@ || $!;
     my $loop = IO::Async::Loop->new;
 
     my $server = PAGI::Server->new(app => $app, port => 5015);
@@ -523,10 +582,8 @@ attach with C<add> and listen with C<listen>; that is the whole API.
 
 =item *
 
-Because you are embedding rather than going through C<bin/pagi-server>, B<you>
-wire the Future::IO backend with C<use Future::IO::Impl::IOAsync> -- see
-L</Who wires the Future::IO backend> above. Without it, Future::IO-based handlers
-will not tick.
+When embedding the server, load L<Future::IO::Impl::IOAsync> before
+any library that uses Future::IO. See L</Who wires the Future::IO backend>.
 
 =back
 
@@ -543,12 +600,14 @@ about a second.
 
 The wiring has three parts:
 
+    use v5.24;
+    use warnings;
     BEGIN { $ENV{IO_ASYNC_LOOP} = 'EV' }   # before any IO::Async load
     use IO::Async::Loop;
-    use Future::IO;
     use Future::IO::Impl::IOAsync;          # embedder wires the Future::IO backend
     use PAGI::Server;
 
+    my $app = do './app.pl' or die $@ || $!;
     my $loop = IO::Async::Loop->new;        # EV-backed, per IO_ASYNC_LOOP above
 
     my $server = PAGI::Server->new(app => $app, port => 5016);
