@@ -211,23 +211,20 @@ sub lifespan {
     return ($run, $stop, $scope->{state});
 }
 
-subtest '14 drains once and waits only for an owned tick' => sub {
+subtest '14 waits for a tick without reading the request body' => sub {
     @timers = ();
     my ($run, $stop, $state) = lifespan($app{14});
     my $connection = bless {}, 'Local::Connection';
-    my (@events, $reads);
+    my @events;
     my $call = $app{14}->({type => 'http', path => '/stream', state => $state,
-        'pagi.connection' => $connection}, sub {
-            die "receive after drain\n" if $reads++;
-            Future->done({type => 'http.request', more => 0});
-        }, sub { push @events, $_[0]; Future->done });
+        'pagi.connection' => $connection}, sub { die "unexpected receive\n" },
+        sub { push @events, $_[0]; Future->done });
     $timers[0]->done;
     is $events[1]{body}, qq({"tick":1}\n);
     $timers[1]->done;
     is $state->{ticks}->beats, 1;
     $connection->leave;
     ok $call->is_done && $connection->{work}->is_cancelled;
-    is $reads, 1;
     $stop->done({type => 'lifespan.shutdown'});
     ok $run->is_done;
     ok !grep { !$_->is_ready } @timers;

@@ -48,7 +48,7 @@ How you poke an example depends on its protocol:
 
 ## Example List
 1. `01-hello-http` - minimal HTTP response
-2. [02-streaming-response](02-streaming-response/README.md) - drain the request, guard the interval and recheck before trailers
+2. [02-streaming-response](02-streaming-response/README.md) - stream chunks, cancel the timer on disconnect and recheck before trailers
 3. `03-request-body` - reads multi-event request bodies
 4. [04-websocket-echo](04-websocket-echo/README.md) - echo text and bytes, then close once on `bye`
 5. [05-sse-broadcaster](05-sse-broadcaster/README.md) - interrupt a quiet interval and close on live EOF

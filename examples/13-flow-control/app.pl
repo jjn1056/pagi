@@ -21,14 +21,6 @@ sub maybe_sleep {
     return $HAS_FUTURE_IO ? Future::IO->sleep($seconds) : Future->done;
 }
 
-async sub watch_sse_disconnect {
-    my ($receive) = @_;
-    while (1) {
-        my $event = await $receive->();
-        return $event if $event->{type} eq 'sse.disconnect';
-    }
-}
-
 # Stand-in for a real high-frequency source (market data, a sensor, a metrics
 # stream): a fresh reading every 20ms, padded to ~2KB so a throttled client
 # builds a visible backlog within a few seconds.
@@ -48,13 +40,14 @@ async sub app {
         headers => [ [ 'content-type', 'text/event-stream' ] ],
     });
 
-    my $transport  = $scope->{'pagi.transport'};   # undef if the server can't measure
-    my $disconnect = watch_sse_disconnect($receive);
+    my $conn = $scope->{'pagi.connection'};
+    my $transport = $scope->{'pagi.transport'};   # undef if the server can't measure
 
     my ($sent, $skipped, $iter) = (0, 0, 0);
 
-    until ($disconnect->is_ready) {
-        my $reading = await current_reading();
+    while ($conn->is_connected) {
+        my $reading = await $conn->cancel_on_end(\&current_reading);
+        last unless $conn->is_connected;
         $iter++;
 
         # Conflate: skip this reading if the client is already behind -- it will

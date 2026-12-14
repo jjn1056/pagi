@@ -11,13 +11,6 @@ async sub app {
 
     die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'http';
 
-    # Drain request body if present
-    while (1) {
-        my $event = await $receive->();
-        last if $event->{type} ne 'http.request';
-        last unless $event->{more};
-    }
-
     # Check if server supports fullflush extension
     my $supports_fullflush = exists $scope->{extensions}{fullflush};
 

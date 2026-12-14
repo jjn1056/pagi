@@ -457,9 +457,9 @@ source accessible to all of them.
 
 =head2 Choosing where to handle a tick
 
-In F<examples/14-periodic-events> the application subscribes directly.
-The C</stream> route has drained the HTTP request body. While waiting for
-the next tick it only needs to know whether the client is still there.
+In F<examples/14-periodic-events> the C</stream> route subscribes
+directly to the hub. It needs no request data, so it can wait for
+the next tick without calling C<$receive>.
 
     use v5.26;
     use warnings;

@@ -40,7 +40,7 @@ alarm 20;
 
 my %apps;
 my $selectors = $] >= 5.026 && eval { require Future::Selector; Future::Selector->VERSION(0.05); 1 };
-for my $id (qw(02 04 05 18 20 21)) {
+for my $id (qw(02 04 05 13 18 20 21)) {
     next if !$selectors && ($id eq '18' || $id eq '20');
     my ($file) = glob "$FindBin::Bin/../examples/$id-*/app.pl";
     $apps{$id} = eval "package Example$id; do \$file" or die "$id: $@ $!";
@@ -70,7 +70,6 @@ sub run_app {
     $conn = bless {}, 'Local::Connection';
     my $type = $id =~ /^(04|18)$/ ? 'websocket' : $id =~ /^(02|20)$/ ? 'http' : 'sse';
     deliver({type => 'websocket.connect'}) if $type eq 'websocket';
-    deliver({type => 'http.request', more => 0}) if $id eq '02';
     return $apps{$id}->({type => $type, 'pagi.connection' => $conn, query_string => $query},
         sub { @queue ? Future->done(shift @queue) : ($input = Future->new) },
         sub {
@@ -83,6 +82,8 @@ sub tick { $timers[-1]->done }
 
 subtest '02 owns a wrapped data send and rechecks before trailers' => sub {
     my $app = run_app('02', 2);
+    is types(), [qw(http.response.start http.response.body)], 'first chunk without a request event';
+    ok !$input, 'no request body read';
     $conn->end;
     ok !$app->is_ready && !$gate->is_ready;
     $gate->fail("audit failed\n");
@@ -128,6 +129,16 @@ subtest '05 cancels only its idle timer' => sub {
     $gate->fail("late\n");
     is scalar $app->failure, "late\n";
     is types(), [qw(sse.start sse.send)];
+};
+
+subtest '13 stops the next reading without consuming SSE input' => sub {
+    my $app = run_app('13');
+    tick();
+    is types(), [qw(sse.start sse.send)];
+    ok !$input, 'no receive for disconnect detection';
+    $conn->end;
+    ok $timers[-1]->is_cancelled;
+    ok $app->is_done;
 };
 
 subtest '18 input across a held tick and one owner of Close' => sub {

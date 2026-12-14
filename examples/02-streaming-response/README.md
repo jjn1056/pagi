@@ -1,7 +1,7 @@
 # 02 – Streaming Response with Disconnect Handling
 
 Shows how to:
-- Drain the incoming `http.request` body (if any) before replying.
+- Start streaming immediately without reading the request body.
 - Send multiple `http.response.body` chunks with `more => 1`.
 - Emit `http.response.trailers` when `trailers => 1` was advertised.
 - Cancel only the sleep. Await each chunk and recheck after the final body

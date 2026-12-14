@@ -131,8 +131,9 @@ C<$receive> until one has C<< more >> false, accumulating as you go:
 
     $app;
 
-The body bytes are raw and undecoded; the application decides how to interpret
-them. Even when you do not need the body, drain it before responding.
+The application decides how to interpret the raw body bytes. If the
+response doesn't depend on the body, you can reply without calling
+C<$receive>. The server handles any unread bytes.
 
 =head2 Streaming a response
 
@@ -280,8 +281,9 @@ receive middleware is auditing a message, the server may already have
 delivered it. Cancelling that receive and starting another can lose the
 message.
 
-F<examples/14-periodic-events> has already drained the HTTP request.
-Only the next tick is disposable. The worker keeps running both timers.
+In F<examples/14-periodic-events> the stream needs only the next tick
+from the worker. A disconnect cancels this handler's wait. The worker
+keeps running both timers.
 
     use v5.40;
     use Future::AsyncAwait;
@@ -669,13 +671,6 @@ C<< $scope->{state} >>. This complete app handles both scope types:
         }
 
         die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'http';
-
-        # Drain the request body, then reply using the shared state.
-        while (1) {
-            my $event = await $receive->();
-            last if $event->{type} ne 'http.request';
-            last unless $event->{more};
-        }
 
         my $greeting = ( $scope->{state} // {} )->{greeting} // 'Hello';
         await $send->({

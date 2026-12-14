@@ -29,8 +29,7 @@ assume any particular loop.
   `$hub->next_tick` to get a `Future` the background source resolves on the next
   tick, and awaits it. Non-blocking, so other requests are served while this one
   waits.
-- `GET /stream` emits one NDJSON line (`{"tick":N}`) per tick. After
-  draining the request body the handler has no more input to read. It
+- `GET /stream` emits one NDJSON line (`{"tick":N}`) per tick. The handler
   uses `cancel_on_end` for the next tick and awaits each send directly.
   A disconnect releases the pending subscription. A send that has already
   started can still finish or report an error.

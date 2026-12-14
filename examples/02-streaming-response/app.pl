@@ -11,29 +11,11 @@ use warnings;
 use Future::AsyncAwait;
 use Future::IO;
 
-# Drain the request body - keeps reading http.request events until
-# we get one with more => 0 (end of body) or a non-request event.
-# The await yields control to the event loop - this is NOT blocking.
-async sub drain_request {
-    my ($receive) = @_;
-
-    while (1) {
-        my $event = await $receive->();
-        # Exit if not a request event (e.g., http.disconnect)
-        last if $event->{type} ne 'http.request';
-        # Exit if this is the final body chunk
-        last unless $event->{more};
-    }
-}
-
 async sub app {
     my ($scope, $receive, $send) = @_;
 
     die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'http';
     my $conn = $scope->{'pagi.connection'};
-
-    # First, drain any request body
-    await drain_request($receive);
     return unless $conn->is_connected;
 
     # Start the response with chunked encoding and trailers

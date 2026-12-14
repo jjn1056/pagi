@@ -114,16 +114,11 @@ async sub handle_lifespan {
 }
 
 async sub handle_http {
-    my ($scope, $receive, $send) = @_;
+    my ($scope, $send) = @_;
 
+    my $conn = $scope->{'pagi.connection'};
+    return unless $conn->is_connected;
     my $hub = $scope->{state}{ticks};
-
-    # Drain the request body.
-    while (1) {
-        my $event = await $receive->();
-        return if $event->{type} ne 'http.request';
-        last unless $event->{more};
-    }
 
     if (($scope->{path} // '/') eq '/stream') {
         # A long-running stream driven by events OUTSIDE this handler: each tick
@@ -136,7 +131,6 @@ async sub handle_http {
             headers => [ ['content-type', 'application/x-ndjson'] ],
         });
 
-        my $conn = $scope->{'pagi.connection'};
         while ($conn->is_connected) {
             my $tick = await $conn->cancel_on_end(sub { $hub->next_tick });
             last unless $conn->is_connected;
@@ -180,7 +174,7 @@ my $app = async sub {
     my ($scope, $receive, $send) = @_;
 
     return await handle_lifespan($scope, $receive, $send) if $scope->{type} eq 'lifespan';
-    return await handle_http($scope, $receive, $send)     if $scope->{type} eq 'http';
+    return await handle_http($scope, $send) if $scope->{type} eq 'http';
 
     # Decline any other scope by raising -- the canonical PAGI idiom.
     die "Unsupported scope type: $scope->{type}";
