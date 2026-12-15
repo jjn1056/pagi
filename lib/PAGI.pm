@@ -266,16 +266,15 @@ middleware work. Success alone does not establish client delivery.
 
 =back
 
-Once the SSE stream has started, use C<cancel_on_end> to stop an idle
-read when the client leaves. Await the send separately so the application
-sees any error from middleware.
+After starting SSE, a bounded read can finish. A private subscription
+that may wait indefinitely needs a wakeup. See L<PAGI::Cookbook/Detecting client disconnect>.
 
     use v5.40;
     use Future::AsyncAwait;
 
     async sub send_next ($scope, $send, $feed) {
         my $conn = $scope->{'pagi.connection'};
-        my $text = await $conn->cancel_on_end(sub { $feed->next_text });
+        my $text = await $feed->next_text;
         return unless $conn->is_connected && defined $text;
         await $send->({ type => 'sse.send', data => $text });
     }

@@ -1,4 +1,5 @@
 use v5.26;
+use Future;
 use Future::AsyncAwait;
 use Future::IO;
 use Future::Selector;
@@ -18,11 +19,19 @@ async sub app {
 
     return unless $conn->is_connected;
 
+    # Raw Future bookkeeping. Select readiness and consume each result once.
     my ($input, $tick);
+    my $read = sub {
+        $input = $receive->();
+        my $ready = $input->new;
+        $input->on_ready(sub { $ready->done });
+        return $ready;
+    };
     my $loop = (async sub {
         my $selector = Future::Selector->new;
         my $n = 0;
-        $selector->add(data => 'input', f => $input = $receive->());
+        $selector->add(data => 'end', f => $conn->end_future);
+        $selector->add(data => 'input', f => $read->());
         $selector->add(data => 'tick', f => $tick = Future::IO->sleep(1));
 
         while ($conn->is_connected) {
@@ -31,7 +40,9 @@ async sub app {
 
             # EOF takes precedence if a timer is ready in the same batch.
             if ($ready{input}) {
-                my $event = $input->get;
+                my $ready = $input;
+                undef $input;
+                my $event = $ready->get;
                 return 0 if $event->{type} eq 'http.disconnect';
                 $buffer .= $event->{body} // '';
                 while ($conn->is_connected && $buffer =~ s/\A\s*(-?\d+)\s*\n//) {
@@ -41,7 +52,7 @@ async sub app {
                     await $send->({ type => 'http.response.body', body => "got $number, total $total\n", more => 1 });
                 }
                 last unless $event->{more} && $conn->is_connected;
-                $selector->add(data => 'input', f => $input = $receive->());
+                $selector->add(data => 'input', f => $read->());
             }
 
             if ($ready{tick} && $conn->is_connected) {
@@ -54,20 +65,27 @@ async sub app {
         return 1;
     })->();
 
-    # The loop owns both waits. Release them on success, failure or cancellation.
-    $loop->on_ready(sub {
-        $input->cancel if $input && !$input->is_ready;
+    # The timer is private. A receive wrapper may still owe work.
+    $loop->on_cancel(sub {
         $tick->cancel if $tick && !$tick->is_ready;
+        $input->cancel if $input && !$input->is_ready;
     });
-
-    return unless await $loop;
-    # Input may have failed during the last send, before the peer left.
-    $input->get if $input && $input->is_failed;
-    unless ($conn->is_connected) {
-        warn "running total stopped after $count numbers: " . $conn->disconnect_reason . "\n";
-        return;
+    my $ok = eval { await $loop; 1 };
+    my $error = $@;
+    $tick->cancel if $tick && !$tick->is_ready;
+    if ($input) {
+        # An output error may leave a server read parked. Abort wakes it.
+        $conn->abort('output failed') if !$ok && $conn->is_connected && !$input->is_ready;
+        my $read_ok = eval { await $input; 1 };
+        if (!$read_ok) {
+            my $read_error = $@;
+            die $read_error if $ok;
+            warn $read_error;
+        }
     }
-    await $send->({ type => 'http.response.body', body => "done: $count numbers, total $total\n", more => 0 });
+    die $error unless $ok;
+    return unless $conn->is_connected;
+    await $send->({ type => 'http.response.body', body => "done: $count numbers, total $total\n", more => 0 }) if $loop->get;
 }
 
 \&app;

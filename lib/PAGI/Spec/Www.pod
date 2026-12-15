@@ -34,7 +34,7 @@ Content>). A WebSocket send made once the server has sent a Close of its own
 is a no-op, as one after the transport closed is, and like it
 resolves on a later turn of the event loop (PAGI core 0.6).
 Every C<http>, C<websocket> and C<sse> connection MUST provide
-C<cancel_on_end($code)> for a single disposable wait. See
+removable C<on_end> registrations. See
 L</Connection Object Interface>. Cancelling a pending server receive
 preserves the next event. An application reading through middleware
 should keep its receive pending while it handles other events.
@@ -501,10 +501,10 @@ C<response_complete> to learn when the body has actually finished.
 B<C<on_complete($callback)>> - Registers a callback invoked B<only when the request completes successfully> (the response was fully delivered without the client disconnecting). The counterpart to C<on_disconnect>.
 
     $conn->on_complete(sub {
-        commit_transaction();   # finished cleanly
+        record_completed_response();
     });
 
-A callback registered after a clean end is invoked immediately; one
+A callback registered after a clean end is invoked immediately. One
 registered after an abnormal end never runs. The server MUST release its
 references to registered callbacks once the terminal outcome has been
 delivered.
@@ -541,9 +541,18 @@ is read from the object, which is immutable once terminal. Registration,
 ordering, exception isolation, and reference release match C<on_disconnect> and
 C<on_complete>.
 
-    $conn->on_end(sub ($reason, $detail) {
-        release_subscription();   # ran on whichever ending occurred
-    });
+C<on_end> MUST return a registration object with a synchronous C<remove>
+method. Ignoring or dropping the handle leaves the callback registered.
+C<remove> MUST release the callback and prevent its invocation if it has
+not started, even during deferred delivery or when an earlier callback
+removes a later one. Repeated removal and removal after invocation are
+no-ops. When the scope has already ended, C<on_end> MUST invoke the callback
+immediately and return an inert registration. Storage for registrations MUST stay
+proportional to the number still active.
+
+    my $hook = $conn->on_end(sub { $subscription->stop });
+    # Retire this subscription while the scope can still be active.
+    $hook->remove;
 
 B<C<end_future()>> - Returns a Future that resolves when the scope ends, for
 B<either> outcome, with the reason token on an abnormal end and C<undef> on a
@@ -556,76 +565,32 @@ as for C<disconnect_future>.
 
     my $reason = await $conn->end_future;   # token, or undef on a clean end
 
-B<C<cancel_on_end($code)>> returns a distinct Future for one operation.
+Each call to C<end_future> or C<disconnect_future> creates a separate
+observer. The server MUST release a cancelled observer promptly. Retain
+a single end signal across repeated waits. Dropping a local variable
+does not withdraw a callback already attached to the observer.
 
-    use v5.40;
-    use Future::AsyncAwait;
+B<Ownership of work.> Ending the scope MUST NOT by itself cancel the
+application Future. The server settles its own protocol operations as
+described in L</State Transition Order>. Application code owns work it
+starts, including middleware, resource cleanup and any pending writes.
+Observe their results even after disconnect. Give dependencies their
+own deadlines. See L<PAGI::Spec/Application Completion Contract>.
 
-    async sub send_next ($conn, $send, $feed) {
-        my $item = await $conn->cancel_on_end(sub { $feed->next_item });
-        return unless $conn->is_connected && defined $item;
-        await $send->({ type => 'sse.send', data => $item });
-    }
+C<is_connected> can prevent the next operation. If a one-second delay is
+acceptable, let the timer finish and check C<is_connected> before sending.
+For a longer wait, use C<on_end> if you need to release resources promptly.
+If a subscription can wait forever for the next message, its owner needs
+to arrange a wakeup so the handler can reach cleanup even on a quiet feed.
+See L<PAGI::Cookbook/Broadcasting events> and L<PAGI::Cookbook/Detecting client disconnect>.
 
-Give it a factory for work the caller owns and can afford to cancel.
-A plain sub returning a Future and an C<async sub> both work. Do not
-pass a shared operation needed by other subscribers. This call consumes
-no receive event. Checking C<is_connected> alone cannot wake an idle read.
-
-=over
-
-=item *
-
-On an active scope the server MUST call C<$code> once with no arguments.
-On a scope that already ended, including a call from C<on_end>, it MUST
-skip the factory and succeed with an empty list on a later event-loop turn.
-
-=item *
-
-Immediate and pending success MUST preserve the entire result list,
-including order, reference identity, false values and the distinction
-between C<()> and C<(undef)>. Throws and failed Futures MUST preserve the
-exception or full failure tuple, including category and details. Returning
-anything other than a Future MUST fail the call with a diagnostic naming
-C<cancel_on_end> and the expected Future.
-
-=item *
-
-When clean or abnormal end delivery finds work pending, the server MUST
-cancel that work before resuming its waiter with an empty list and final
-connection facts. A result or failure settled before delivery survives,
-even when C<is_connected> is already false. If the factory ends the scope
-itself, preserve an already settled result. Cancel pending work returned
-by that factory and resolve empty on a later turn.
-
-=item *
-
-Cancelling the returned Future MUST cancel its pending work and leave the
-call cancelled. It MUST leave other calls, observers and the scope alone.
-Independent cancellation of the work while the call is active MUST fail
-the call with an explicit unexpected-cancellation error.
-
-=item *
-
-Each call MUST settle once and release its registration, factory and work,
-including when a callback dies. A throwing cancellation hook must not
-strand the waiter or other calls. Storage MUST remain proportional to
-pending calls. See L</State Transition Order>.
-
-=back
-
-The result belongs to the operation. It grants no permission to send or
-close. Success can also return an empty list. In scalar context C<undef>
-can mean EOF or interruption. Have the source return C<(1, $value)> on
-completion if the distinction matters. If a consuming read won the race,
-its owner decides whether to acknowledge or release the item. Check the
-connection separately. Sending a local C<websocket.close> starts the
-closing handshake and can leave the scope active. Never send a second
-Close on that account.
-
-Await sends, required writes and cleanup outside the factory. A middleware
-send can still fail after the peer leaves. Give required operations their
-own timeouts. See L<PAGI::Spec/Application Completion Contract>.
+Only stop work that belongs to this subscriber. Cancelling a suspended async routine
+can skip code following an C<await>, including rollback. Cancellation
+cannot undo side effects. If a read consumed an item as the connection
+ended, its owner decides whether to release or acknowledge it.
+For work shared by several requests, release this request's wait.
+The owner still needs to observe completion or failure after the last
+viewer leaves. See L<PAGI::Cookbook/One report and two viewers>.
 
 B<C<abort($detail)>> - Requests that the server end this scope's transport
 now: close the connection on HTTP/1.1, reset only this stream
@@ -798,7 +763,7 @@ MUST provide C<pagi.connection> on every C<http>, C<websocket>, and C<sse> scope
 
 =item 2.
 
-MUST implement C<is_connected()>, C<disconnect_reason()>, C<disconnect_detail()>, C<close_code()>, C<close_reason()>, C<on_disconnect()>, C<on_complete()>, C<on_end()>, C<disconnect_future()>, C<end_future()>, C<cancel_on_end()>, C<response_started()>, C<response_complete()>, and C<abort()> methods
+MUST implement C<is_connected()>, C<disconnect_reason()>, C<disconnect_detail()>, C<close_code()>, C<close_reason()>, C<on_disconnect()>, C<on_complete()>, C<on_end()>, C<disconnect_future()>, C<end_future()>, C<response_started()>, C<response_complete()>, and C<abort()> methods
 
 =item 3.
 
@@ -867,17 +832,8 @@ construction.
 
 Alongside this order, C<end_future()> resolves at step 3 and C<on_end>
 callbacks are invoked at step 4, both carrying the same reason token as
-C<disconnect_future> and C<on_disconnect>. C<on_end> fires exactly once for the
-scope, here on the abnormal path and per the clean-end order below on the clean
-path.
-
-Calls to C<cancel_on_end> still pending at end delivery are settled as
-part of the end's delivery, on both the abnormal and the clean path: for each
-call, the server cancels the work, then resolves the call's Future. The
-order among calls, and between calls and the terminal
-callbacks or the settlement of pending sends and receives, is not specified. That settlement is a terminal delivery like the
-callbacks: never synchronous inside an application's own call into C<$send>
-or C<$receive>.
+C<disconnect_future> and C<on_disconnect>. Each C<on_end> registration still active at its turn fires once, here on
+the abnormal path and per the clean-end order below on the clean path.
 
 This order applies to every scope type, and to an end initiated by
 C<abort> exactly as to one detected on the transport. Delivery of every
@@ -1124,7 +1080,10 @@ double-unlink.
 
 =head3 Example: Work That Stops When the Client Leaves
 
-Each route supplies its own source, subscription or lookup.
+Each route supplies its own source, subscription or lookup. A bounded
+read can finish. A subscription that can wait forever needs a wakeup.
+The examples check the connection after each read because terminal
+state can become visible before the notification runs.
 
 B<Streaming HTTP.> For a GET, borrow a source returning a Future of
 bytes, or C<undef> at EOF. Its owner releases it. Awaiting the whole
@@ -1143,7 +1102,7 @@ body send before sending them.
         });
 
         while ($conn->is_connected) {
-            my $bytes = await $conn->cancel_on_end(sub { $source->next_chunk });
+            my $bytes = await $source->next_chunk;
             last unless $conn->is_connected && defined $bytes;
             await $send->({ type => 'http.response.body', body => $bytes, more => 1 });
         }
@@ -1153,17 +1112,21 @@ body send before sending them.
 
 B<Server-sent events.> The handler owns this subscription. A pending
 read stops even on a quiet feed. Await unsubscribe on every exit,
-preserving the first failure if cleanup also fails.
+preserving the first failure if cleanup also fails. Here C<stop>
+synchronously asks a private subscription to finish. It clears the
+pending read before waking it with C<undef> because that can resume the
+handler immediately. C<unsubscribe> performs asynchronous cleanup.
 
     use v5.40;
     use Future::AsyncAwait;
 
     async sub stream_events ($scope, $send, $feed) {
         my $conn = $scope->{'pagi.connection'};
+        my $hook = $conn->on_end(sub { $feed->stop });
         my $ok = eval {
-            await $send->({ type => 'sse.start', status => 200 });
+            await $send->({ type => 'sse.start', status => 200 }) if $conn->is_connected;
             while ($conn->is_connected) {
-                my $text = await $conn->cancel_on_end(sub { $feed->next_text });
+                my $text = await $feed->next_text;
                 last unless $conn->is_connected && defined $text;
                 await $send->({ type => 'sse.send', data => $text });
             }
@@ -1171,6 +1134,7 @@ preserving the first failure if cleanup also fails.
             1;
         };
         my $error = $@;
+        $hook->remove;
         my $released = eval { await $feed->unsubscribe; 1 };
         my $cleanup_error = $@;
         if (!$ok) {
@@ -1181,8 +1145,7 @@ preserving the first failure if cleanup also fails.
     }
 
 B<WebSocket.> A plain echo only needs C<$receive> and C<$send>.
-Here only the optional quote lookup, which returns a Future of text,
-needs interruption. This handler alone decides on local Close.
+Here the bounded quote lookup can finish after disconnect. This handler alone decides on local Close.
 
     use v5.40;
     use Future::AsyncAwait;
@@ -1203,7 +1166,7 @@ needs interruption. This handler alone decides on local Close.
                 return;
             }
             if (defined $text && $text eq 'quote') {
-                $text = await $conn->cancel_on_end(sub { $lookup->() });
+                $text = await $lookup->();
             }
             return unless $conn->is_connected;
             my %payload = defined $text ? (text => $text) : (bytes => $frame->{bytes});
@@ -1212,7 +1175,9 @@ needs interruption. This handler alone decides on local Close.
     }
 
 B<Long poll.> The route supplies a callback that returns a Future for
-the next event as bytes. If the source consumes events, arrange to
+the next event as bytes. It uses the connection to release its own
+waiter on disconnect, as in F<examples/14-periodic-events>. If the
+source consumes events, arrange to
 release an unclaimed event.
 
     use v5.40;
@@ -1220,7 +1185,7 @@ release an unclaimed event.
 
     async sub long_poll_handler ($scope, $send, $wait_for_event) {
         my $conn = $scope->{'pagi.connection'};
-        my $event = await $conn->cancel_on_end($wait_for_event);
+        my $event = await $wait_for_event->($conn);
         return unless $conn->is_connected;
 
         await $send->({
@@ -3382,9 +3347,8 @@ stall later ones; C<buffered_amount> counts waiting sends. Header byte
 safety refers to RFC 9110 S5.1 and S5.5 instead of listing bytes, so a header
 name must be a token and a value a valid field value. Header names an
 application sends SHOULD be lowercase (they were MUST), and an intermediary
-compares them case-insensitively. C<cancel_on_end> returns the values
-of an owned wait or interrupts it when the scope ends. Applications
-await sends separately. SSE preserves empty data and ID fields.
+compares them case-insensitively. C<on_end> returns a removable registration.
+Cancelled observers are released promptly. SSE preserves empty data and ID fields.
 Clarified that cancelling a pending server receive consumes no event.
 Middleware may already have received an event and need not replay it.
 Applications continuing to read should keep the same receive across ticks.

@@ -27,8 +27,11 @@ async sub app {
     });
 
     for my $n (1 .. 3) {
-        await $conn->cancel_on_end(sub { Future::IO->sleep(1) }) if $n > 1;
         last unless $conn->is_connected;
+        if ($n > 1) {
+            await Future::IO->sleep(1);
+            last unless $conn->is_connected;
+        }
         await $send->({ type => 'http.response.body', body => "Chunk $n\n", more => 1 });
     }
 

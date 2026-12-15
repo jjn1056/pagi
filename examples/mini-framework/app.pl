@@ -55,6 +55,7 @@ package Nano {
             my ($scope, $receive, $send) = @_;
             die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'http';
 
+            my $conn = $scope->{'pagi.connection'};
             for my $route (@{ $self->{routes} }) {
                 next unless $route->{method} eq $scope->{method};
                 next unless my @values = $scope->{path} =~ $route->{regex};
@@ -67,15 +68,16 @@ package Nano {
                 my $reply = $route->{handler}->({ scope => $scope, params => \%params });
                 $reply = await $reply if blessed($reply) && $reply->isa('Future');
 
-                return await _reply($send, 200, $reply);
+                return await _reply($conn, $send, 200, $reply);
             }
 
-            return await _reply($send, 404, "Not Found\n");
+            return await _reply($conn, $send, 404, "Not Found\n");
         };
     }
 
     async sub _reply {
-        my ($send, $status, $body) = @_;
+        my ($conn, $send, $status, $body) = @_;
+        return unless $conn->is_connected;
         $body = encode('UTF-8', $body);
         await $send->({
             type    => 'http.response.start',
@@ -85,6 +87,7 @@ package Nano {
                 [ 'content-length', length $body ],
             ],
         });
+        return unless $conn->is_connected;
         await $send->({ type => 'http.response.body', body => $body, more => 0 });
     }
 }
@@ -109,7 +112,15 @@ $app->get('/hello/:name' => sub {
 # request, a timer) and the server keeps serving everyone else in the meantime.
 $app->get('/slow/:secs' => async sub {
     my ($req) = @_;
-    await Future::IO->sleep( $req->{params}{secs} );
+    # Raw Future bookkeeping belongs to the route that owns this timer.
+    my $conn = $req->{scope}{'pagi.connection'};
+    my $timer = Future::IO->sleep($req->{params}{secs});
+    my $hook = $conn->on_end(sub { $timer->cancel unless $timer->is_ready });
+    my $ok = eval { await $timer; 1 };
+    my $error = $@;
+    $hook->remove;
+    return if $timer->is_cancelled && !$conn->is_connected;
+    die $error unless $ok;
     "Waited $req->{params}{secs}s without blocking another request.\n";
 });
 

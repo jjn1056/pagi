@@ -4,8 +4,8 @@ Shows how to:
 - Start streaming immediately without reading the request body.
 - Send multiple `http.response.body` chunks with `more => 1`.
 - Emit `http.response.trailers` when `trailers => 1` was advertised.
-- Cancel only the sleep. Await each chunk and recheck after the final body
-  before sending trailers.
+- Check the connection after each one-second pause and again after the
+  final body before sending trailers.
 
 ## Quick Start
 

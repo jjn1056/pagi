@@ -28,6 +28,21 @@ pagi-server --app examples/05-sse-broadcaster/app.pl --port 5000
 Most examples run on Perl 5.24 or later. Examples 14, 17, 18 and 20
 require Perl 5.26 or later and `Future::Selector`.
 
+### Reading the disconnect examples
+
+**[Report room](22-report-room/README.md)** lets you try disconnects in a
+browser. Run one SQLite transaction, close either of two live SSE streams
+and rejoin to see the result. The duplicate ticket case verifies rollback
+even after every viewer has left. DBI and DBD::SQLite are local to this example.
+
+Start with [05](05-sse-broadcaster/README.md). It lets a short pause
+finish and checks the connection before sending. [21](21-sse-endings/README.md)
+shows the extra work to interrupt a long timer promptly using raw Futures.
+[14](14-periodic-events/README.md) gives each viewer a separate wait
+on a shared worker. [18](18-bidirectional-websocket/README.md)
+and [20](20-streaming-echo/README.md) show the harder case where a send
+and a receive can both be inside middleware when the peer leaves.
+
 Examples assume you understand the core specification -- see L<PAGI::Tutorial>
 and L<PAGI::Spec>.
 
@@ -55,10 +70,10 @@ How you poke an example depends on its protocol:
 
 ## Example List
 1. `01-hello-http` - minimal HTTP response
-2. [02-streaming-response](02-streaming-response/README.md) - stream chunks, cancel the timer on disconnect and recheck before trailers
+2. [02-streaming-response](02-streaming-response/README.md) - stream chunks and recheck the connection before trailers
 3. `03-request-body` - reads multi-event request bodies
 4. [04-websocket-echo](04-websocket-echo/README.md) - echo text and bytes, then close once on `bye`
-5. [05-sse-broadcaster](05-sse-broadcaster/README.md) - interrupt a quiet interval and close on live EOF
+5. [05-sse-broadcaster](05-sse-broadcaster/README.md) - send three events a second apart and close the stream
 6. `06-lifespan-state` - lifespan protocol with shared state
 7. `07-extension-fullflush` - middleware using the `fullflush` extension
 8. `08-tls-introspection` - prints TLS metadata when present
@@ -70,7 +85,8 @@ How you poke an example depends on its protocol:
 14. [18-bidirectional-websocket](18-bidirectional-websocket/README.md) - keep a receive across ticks and let one loop handle echo and Close
 15. `19-shutdown-cleanup` - per-connection cleanup that finishes before the process exits: a WebSocket app saves each session asynchronously on its `server_shutdown` disconnect, and `lifespan.shutdown` runs after them all
 16. [20-streaming-echo](20-streaming-echo/README.md) - keep every upload chunk across ticks and finish the last send before reporting the total
-17. [21-sse-endings](21-sse-endings/README.md) - distinguish a source failure from a send failure and stop on deadline
+17. [21-sse-endings](21-sse-endings/README.md) - interrupt a long timer, set a deadline and distinguish source failures from send failures
+18. [22-report-room](22-report-room/README.md) - watch a SQLite batch from two independent SSE requests and rejoin after commit or rollback
 
 ## Embedding & event loops
 

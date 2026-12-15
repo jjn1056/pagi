@@ -17,20 +17,21 @@ alarm 25;
     package Local::Connection;
     sub is_connected { !$_[0]{gone} }
     sub disconnect_reason { $_[0]{gone} }
-    sub cancel_on_end {
-        my ($self, $start) = @_;
-        my $work = $self->{work} = $start->();
-        my $call = $self->{call} = Future->new;
-        $call->on_cancel(sub { $work->cancel });
-        $work->on_done($call)->on_fail($call);
-        return $call;
-    }
     sub leave {
         my ($self) = @_;
         $self->{gone} = 'client_closed';
-        $self->{work}->cancel if $self->{work} && !$self->{work}->is_ready;
-        $self->{call}->done if $self->{call} && !$self->{call}->is_ready;
+        $_->() for values %{$self->{hooks}};
+        $self->{end}->done($self->{gone}) if $self->{end};
     }
+    sub abort { $_[0]->leave }
+    sub end_future { $_[0]{end} ||= Future->new }
+    sub on_end {
+        my ($self, $cb) = @_;
+        my $id = ++$self->{serial};
+        $self->{hooks}{$id} = $cb;
+        return bless [$self->{hooks}, $id], 'Local::Hook';
+    }
+    sub Local::Hook::remove { delete $_[0][0]{$_[0][1]} }
 
     package Local::Input;
     use parent -norequire, 'Future';
@@ -191,12 +192,30 @@ for my $exit (qw(send timer cancel)) {
         if ($exit eq 'cancel') { $call->cancel }
         elsif ($exit eq 'timer') { $timers[0]->fail("timer failed\n") }
         else { $timers[0]->done }
-        ok $input->is_cancelled;
+        if ($exit eq 'cancel') { ok $input->is_cancelled }
+        else {
+            ok !$input->is_ready && !$call->is_ready, 'owned until receive returns';
+            ok !$conn->is_connected, 'abort wakes the server read';
+            $input->done({type => 'http.disconnect'});
+        }
         ok $timers[0]->is_ready;
         if ($exit ne 'cancel') {
             ok $call->is_failed;
             is scalar $call->failure, "$exit failed\n" if $call->is_failed;
         }
+    };
+}
+
+for my $id (18, 20) {
+    subtest "$id disconnect while middleware owns a message" => sub {
+        my $input = Future->new;
+        my $call = serve($id, sub { $input });
+        $conn->leave;
+        ok !$input->is_ready && !$call->is_ready;
+        ok $timers[0]->is_cancelled;
+        $input->fail("late audit failure\n");
+        is scalar $call->failure, "late audit failure\n";
+        is scalar @sent, 1, 'no send after disconnect';
     };
 }
 
@@ -224,7 +243,8 @@ subtest '14 waits for a tick without reading the request body' => sub {
     $timers[1]->done;
     is $state->{ticks}->beats, 1;
     $connection->leave;
-    ok $call->is_done && $connection->{work}->is_cancelled;
+    ok $call->is_done && !keys %{$state->{ticks}{waiters}};
+    is scalar keys %{$connection->{hooks}}, 0, 'tick hook retired';
     $stop->done({type => 'lifespan.shutdown'});
     ok $run->is_done;
     ok !grep { !$_->is_ready } @timers;
@@ -287,7 +307,7 @@ subtest '17 alternates real events and propagates the original input failure' =>
     my $idle = Local::Input->new;
     my (@events, $reads);
     my ($run, $stop) = lifespan($app{17});
-    my $call = $app{17}->({type => 'http'}, sub { ++$reads; $idle },
+    my $call = $app{17}->({type => 'http', 'pagi.connection' => bless({}, 'Local::Connection')}, sub { ++$reads; $idle },
         sub { push @events, $_[0]; Future->done });
     my $registered = $idle->registrations;
     $timers[-1]->done for 1..3;
@@ -307,7 +327,7 @@ subtest '17 forwards a tick failure and releases the protocol input' => sub {
     my $tick = Future->new;
     local *EventHub::next_tick = sub { $tick };
     my ($run, $stop) = lifespan($app{17});
-    my $call = $app{17}->({type => 'http'}, sub { $idle }, sub { Future->done });
+    my $call = $app{17}->({type => 'http', 'pagi.connection' => bless({}, 'Local::Connection')}, sub { $idle }, sub { Future->done });
     $tick->fail("no ticks\n");
     ok $call->is_failed && $idle->is_cancelled;
     is scalar $call->failure, "no ticks\n" if $call->is_failed;

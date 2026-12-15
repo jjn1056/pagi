@@ -13,6 +13,10 @@ For each request, one selector watches a protocol receive and a subscription
 to the next tick. If a tick arrives while another layer is processing input,
 that receive stays alive. Replacing it could lose the message.
 
+Place this wrapper directly over the server receive. It cancels its
+unused server read on exit. If another layer has already accepted input
+and started work, await that layer as in [example 20](../20-streaming-echo/README.md).
+
 This example assumes a single reader. Finish or cancel one call to
 `$receive` before starting another. If the reader cancels, the middleware
 keeps the pending selection. A disconnect that arrives before the retry

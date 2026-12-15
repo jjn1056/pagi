@@ -141,8 +141,8 @@ I<Example: F<examples/02-streaming-response>>
 
 To stream, send several C<http.response.body> events with C<< more => 1 >> and a
 final one with C<< more => 0 >>. Declaring C<< trailers => 1 >> on the start
-event lets you finish with an C<http.response.trailers> event. Cancel only a pending
-timer. The application awaits every send, including middleware work. Check
+event lets you finish with an C<http.response.trailers> event. The application
+awaits every send, including middleware work. Check
 the connection again before each part of the ending.
 
     use v5.24;
@@ -163,8 +163,11 @@ the connection again before each part of the ending.
         });
 
         for my $n (1 .. 3) {
-            await $conn->cancel_on_end(sub { Future::IO->sleep(1) }) if $n > 1;
             return unless $conn->is_connected;
+            if ($n > 1) {
+                await Future::IO->sleep(1);
+                return unless $conn->is_connected;
+            }
             await $send->({ type => 'http.response.body', body => "Chunk $n\n", more => 1 });
         }
         return unless $conn->is_connected;
@@ -227,16 +230,25 @@ complete rules.
 =head2 Detecting client disconnect
 
 A WebSocket receive loop already sees C<websocket.disconnect>. See
-F<examples/04-websocket-echo>. A quiet HTTP or SSE feed needs a way to wake
-a pending read without consuming an input event. Use the connection on
-the scope for one wait you own.
+F<examples/04-websocket-echo>. For a short wait, check C<is_connected>
+when it finishes, as in L</Broadcasting events>.
+
+What if nobody ever publishes another message? Use C<on_end> to wake
+your private subscription without consuming an input event. Here
+C<stop> clears the pending
+reader and resolves its Future with C<undef>. Calling it twice is safe.
+A borrowed feed may serve other clients. Stop only your subscription.
 
     use v5.40;
     use Future::AsyncAwait;
 
     async sub send_next ($scope, $send, $feed) {
         my $conn = $scope->{'pagi.connection'};
-        my $event = await $conn->cancel_on_end(sub { $feed->next_item });
+        my $hook = $conn->on_end(sub { $feed->stop });
+        my $event = eval { await $feed->next_item };
+        my $error = $@;
+        $hook->remove;
+        die $error if $error;
         return unless $conn->is_connected && defined $event;
         await $send->({ type => 'sse.send', data => $event });
     }
@@ -247,18 +259,8 @@ unsubscribe on success, disconnect and failure, after the current send
 settles. See the full recipe in
 L<PAGI::Spec::Www/"Example: Work That Stops When the Client Leaves">.
 
-For a heartbeat after the HTTP start, only the interval is disposable.
-
-    use v5.40;
-    use Future::AsyncAwait;
-    use Future::IO;
-
-    async sub heartbeat ($conn, $send) {
-        while ($conn->is_connected) {
-            await $send->({ type => 'http.response.body', body => "ping\n", more => 1 });
-            await $conn->cancel_on_end(sub { Future::IO->sleep(15) });
-        }
-    }
+For a heartbeat that should stop promptly even during a long pause,
+see L</Interrupting a long timer on disconnect>.
 
 A bare server send may discard output. The wrapper below can still fail
 after the tab closes. Await the wrapper directly so the application sees
@@ -276,6 +278,27 @@ that failure. Give required work its own timeout.
         await $app->($scope, $receive, $wrapped);
     }
 
+B<Accepted work and previews.> Once you accept an order, await its
+transaction through commit or rollback. A preview may instead ask a
+private worker to stop at a safe point. In both cases the owner observes
+the final result, even when there is nobody left to receive it.
+
+    my $order = await $orders->place_order($details);
+    return unless $conn->is_connected;
+
+    # In a separate preview handler
+    my $job = $reports->start_preview;
+    my $hook = $conn->on_end(sub { $job->stop });
+    my $result = eval { await $job->finished };
+    my $error = $@;
+    $hook->remove;
+    die $error if $error;
+    return unless $conn->is_connected;
+
+A stop request cannot interrupt synchronous code blocking the loop.
+Set a deadline for work that can stall. Cancelling a suspended async
+routine can skip the code that would have rolled back a transaction.
+
 For ordinary input, use C<< await $receive->() >>. If a timer fires while
 receive middleware is auditing a message, the server may already have
 delivered it. Cancelling that receive and starting another can lose the
@@ -290,7 +313,7 @@ keeps running both timers.
 
     async sub send_ticks ($conn, $send, $hub) {
         while ($conn->is_connected) {
-            my $tick = await $conn->cancel_on_end(sub { $hub->next_tick });
+            my $tick = await $hub->next_tick($conn);
             last unless $conn->is_connected;
             await $send->({
                 type => 'http.response.body', body => qq({"tick":$tick}\n), more => 1,
@@ -325,7 +348,7 @@ the object.
 
 The full connection-state interface (C<is_connected>, C<disconnect_reason>,
 C<disconnect_detail>, C<on_disconnect>, C<on_complete>, C<on_end>,
-C<disconnect_future>, C<end_future>, C<cancel_on_end>, C<response_started>,
+C<disconnect_future>, C<end_future>, C<response_started>,
 C<response_complete>, and C<abort>) is specified in
 L<PAGI::Spec::Www/"Connection State">.
 
@@ -413,9 +436,9 @@ L<PAGI::Spec::Www/"Refusing the handshake">.
 
 I<Example: F<examples/05-sse-broadcaster>>
 
-For a finite stream, cancel the interval when the client leaves. Await
-the event separately. See F<examples/21-sse-endings> for a quiet source,
-a deadline and the difference between a failed read and a failed send.
+Send three events a second apart. If the client leaves during a pause,
+the handler can wait for the rest of that second. Check the connection
+again before sending the event.
 
     use v5.24;
     use warnings;
@@ -435,7 +458,8 @@ a deadline and the difference between a failed read and a failed send.
         );
 
         for my $msg (@events) {
-            await $conn->cancel_on_end(sub { Future::IO->sleep(1) });
+            last unless $conn->is_connected;
+            await Future::IO->sleep(1);
             last unless $conn->is_connected;
             await $send->({ type => 'sse.send', %$msg });
         }
@@ -444,8 +468,61 @@ a deadline and the difference between a failed read and a failed send.
 
     $app;
 
-Using C<< Future::IO->sleep >> rather than C<sleep> keeps the handler
-non-blocking and loop-agnostic.
+C<< Future::IO->sleep >> lets the event loop serve other clients during
+the pause. For a subscription that could wait indefinitely, see
+L</Detecting client disconnect>.
+
+=head2 Interrupting a long timer on disconnect
+
+Suppose you send a heartbeat every 30 seconds. You want the handler to
+return as soon as the tab closes, even if it just started the timer.
+This local C<elapsed> helper uses raw PAGI. It creates a fresh timer
+for each pause, so this handler can safely cancel it.
+
+    use v5.24;
+    use warnings;
+    use Future::AsyncAwait;
+    use Future::IO;
+
+    async sub elapsed {
+        my ($conn, $seconds) = @_;
+        return 0 unless $conn->is_connected;
+
+        my $timer = Future::IO->sleep($seconds);
+        my $hook = $conn->on_end(sub { $timer->cancel unless $timer->is_ready });
+        $timer->on_ready(sub { $hook->remove });
+
+        my $ok = eval { await $timer; 1 };
+        my $error = $@;
+        return 0 if $timer->is_cancelled && !$conn->is_connected;
+        die $error unless $ok;
+        return 1;
+    }
+
+    my $app = async sub {
+        my ($scope, $receive, $send) = @_;
+        my $conn = $scope->{'pagi.connection'};
+        await $send->({ type => 'sse.start', status => 200 });
+
+        while (await elapsed($conn, 30)) {
+            last unless $conn->is_connected;
+            await $send->({ type => 'sse.send', event => 'ping', data => 'alive' });
+        }
+    };
+
+    $app;
+
+Each timer removes its own C<on_end> callback when it settles. Otherwise
+a long stream could accumulate one callback for every heartbeat.
+C<elapsed> returns false if the scope has ended before the wait starts
+or disconnect cancels the timer. Other failures propagate.
+
+The timer can expire after the server records a disconnect but before
+it runs the callback. Check C<is_connected> again before sending. If a
+send has already started, await it in full so you see any middleware
+failure. Keep shared work and required writes out of the timer callback.
+
+See F<examples/21-sse-endings> for a runnable stream with a deadline.
 
 =head2 Ending a stream: C<sse.close>
 
@@ -463,8 +540,10 @@ to the client (SSE has no close frame).
 
     async sub stream_until_done {
         my ($conn, $send, $source) = @_;
+        # This private source wakes its reader on stop.
+        $conn->on_end(sub { $source->stop });
         while ($conn->is_connected) {
-            my $item = await $conn->cancel_on_end(sub { $source->next });
+            my $item = await $source->next;
             last unless $conn->is_connected && defined $item;
             return await $send->({ type => 'sse.close', reason => 'source_error' })
                 if $item->{fatal};
@@ -529,7 +608,8 @@ all.
 The handle is optional: a server that cannot measure its outbound buffer omits
 it, so guard for C<undef>. The first use is B<conflation> -- on a high-frequency
 feed, skip an update when the client is already behind, because it will get the
-next, fresher one. A sparse-but-current feed beats a dense-but-lagging one:
+next, fresher one. Here C<next_update> can wait indefinitely. It returns a
+fresh, cancellable wait for this client alone.
 
     use v5.24;
     use warnings;
@@ -545,8 +625,13 @@ next, fresher one. A sparse-but-current feed beats a dense-but-lagging one:
         my $transport = $scope->{'pagi.transport'};  # undef if unsupported
 
         my $conn = $scope->{'pagi.connection'};
+        my $wait;
+        $conn->on_end(sub { $wait->cancel if $wait && !$wait->is_ready });
         while ($conn->is_connected) {
-            my $update = await $conn->cancel_on_end(sub { next_update() });
+            $wait = next_update();
+            my $update = eval { await $wait };
+            last if $wait->is_cancelled && !$conn->is_connected;
+            die $@ if $@;
             last unless $conn->is_connected && defined $update;
 
             # Skip this tick if the client is falling behind. Threshold relative
@@ -595,6 +680,7 @@ to pause and resume the source:
         my $conn = $scope->{'pagi.connection'};
         return unless $conn->is_connected;
         my $feed = subscribe_to_feed();
+        my $hook = $conn->on_end(sub { $feed->stop });
         my $ok = eval {
             if (my $transport = $scope->{'pagi.transport'}) {
                 $transport->on_high_water(sub { $feed->pause  if $feed });
@@ -602,7 +688,7 @@ to pause and resume the source:
             }
 
             while ($conn->is_connected) {
-                my $data = await $conn->cancel_on_end(sub { $feed->next_event });
+                my $data = await $feed->next_event;
                 last unless $conn->is_connected && defined $data;
                 await $send->({ type => 'sse.send', data => $data });
             }
@@ -610,6 +696,7 @@ to pause and resume the source:
             1;
         };
         my $error = $@;
+        $hook->remove;
         my $subscription = $feed;
         undef $feed;     # the transport callbacks no longer own the subscription
         my $released = eval { await $subscription->cancel; 1 };
@@ -623,7 +710,7 @@ to pause and resume the source:
 
 Here the subscription buffers incoming updates in a bounded queue.
 C<next_event> returns a Future for the next update, or C<undef> at EOF.
-Only the wait for an update can be interrupted. Await each send before
+C<stop> wakes a pending reader with C<undef>. Await each send before
 taking the next update and await C<cancel> to release the subscription.
 The first C<$receive> on a GET would yield C<sse.request>. It tells us
 nothing about how long the client stays.
@@ -800,6 +887,38 @@ The full example pretty-prints more fields (cipher suite, certificate chain) as
 JSON. See L<PAGI::Spec::Tls> for the complete set.
 
 =head1 PUTTING IT TOGETHER
+
+=head2 One report and two viewers
+
+I<Example: F<examples/22-report-room>>
+
+Open the report room and start a batch. A POST accepts the job. Two
+SSE requests watch it. The first gives up after two seconds. The second
+gets the report. Close the tab during the pause between inserts, then
+reopen it to see what the worker recorded.
+
+The application keeps one Future for the transaction and a separate
+Future for each waiting viewer. Here is the part of C<watch> that
+handles a departure.
+
+    my $leave = sub {
+        my $pending = delete $job->{waiting}{$id} or return;
+        $pending->done(0);
+    };
+    my $hook = $conn->on_end($leave);
+
+The deadline can call the same code. Delete the entry first because
+C<done> can resume the handler immediately. When the batch finishes,
+the worker wakes each remaining viewer with C<done(1)>. This lets a
+viewer tell a successful report with zero matches from an expired wait.
+The handler removes its hook, retires its timer and checks the connection
+before sending. Any send already in progress still runs to completion.
+
+Try the duplicate ticket with both viewers disconnected. The child
+rolls back and counts the remaining sales. The worker reaps the child,
+records the failure and logs it even if nobody is watching. Its lifespan
+handler waits for outstanding work during graceful shutdown. Use a
+durable job store if the report must survive a worker restart.
 
 =head2 A real-time job runner
 

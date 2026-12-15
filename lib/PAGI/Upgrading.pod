@@ -15,7 +15,7 @@ version a server implements is C<< $scope->{pagi}{spec_version} >>.
 
 Sub-spec 0.7 lets an application issue a send before an earlier one has
 resolved, requires the server to keep a scope's sends in order, and adds
-C<cancel_on_end> to the connection object. Those are new server
+removable C<on_end> registrations. Those are new server
 requirements, so C<spec_version> moves to C<'0.7'>.
 
 =head2 Application authors
@@ -28,8 +28,8 @@ issued behind pending sends takes effect after them. Under 0.6 or earlier,
 wait for each send to finish before issuing the next. Those versions
 leave the effect of overlapping sends unspecified.
 
-Use the connection to stop a disposable read or timer when the scope
-ends. After starting an HTTP response, read one chunk at a time until
+For a private idle subscription, register its wakeup with C<on_end>.
+A finite read can finish normally. After starting an HTTP response, read one chunk at a time until
 the source returns a Future that resolves to C<undef>. A result can
 arrive even as the connection closes, so check again before sending.
 
@@ -38,7 +38,7 @@ arrive even as the connection closes, so check again before sending.
 
     async sub stream_body ($conn, $send, $source) {
         while ($conn->is_connected) {
-            my $chunk = await $conn->cancel_on_end(sub { $source->next_chunk });
+            my $chunk = await $source->next_chunk;
             last unless $conn->is_connected && defined $chunk;
             await $send->({ type => 'http.response.body', body => $chunk, more => 1 });
         }
@@ -54,9 +54,9 @@ Close or a synthetic ending.
 
 A helper that serializes its sends only to satisfy the old rule can stop on
 a 0.7 scope. Gate on C<spec_version> if the framework also runs on older
-servers. C<cancel_on_end> is present on a scope reporting C<0.7> or
-later; anything that supplies its own C<pagi.connection> (a test client, a
-wrapper) must provide it too.
+servers. Test clients and wrappers providing C<pagi.connection> must
+return a handle from C<on_end>. Remove the registration when switching
+subscriptions, even on error. Ignoring the return value still works.
 
 Middleware that reads the headers an application sent compares their names
 case-insensitively: they SHOULD be lowercase, and no longer MUST be.
@@ -107,12 +107,9 @@ C<websocket.close> or C<sse.close> still fails, and sends pending when the
 connection closes still settle at once. Report C<< version => '0.6' >> once
 this holds.
 
-Implement C<cancel_on_end> as L<PAGI::Spec::Www/"Connection Object
-Interface"> specifies, and settle pending calls in the end delivery as
-L<PAGI::Spec::Www/"State Transition Order"> describes. Keep the pending calls
-in a structure the scope owns and remove each one when it settles: building
-each call on a fresh C<end_future> observer leaves one callback per call on
-the scope's end.
+Return a removable handle from C<on_end>. Release cancelled Future
+observers promptly and preserve notification order during removal.
+See L<PAGI::Spec::Www/"Connection Object Interface">.
 
 =head1 0.5 TO 0.6
 
@@ -146,17 +143,8 @@ has already obtained.
         return $lookup->get;
     }
 
-With 0.7 the connection manages the disposable lookup directly.
-
-    use v5.40;
-    use Future::AsyncAwait;
-
-    async sub lookup_quota ($scope, $quota) {
-        my $conn = $scope->{'pagi.connection'};
-        my $result = await $conn->cancel_on_end(sub { $quota->lookup($scope) });
-        return unless $conn->is_connected;
-        return $result;
-    }
+Use this race only if the lookup is private and safe to abandon.
+A pending send, a wrapped receive or a transaction may still owe work.
 
 C<disconnect_future> returns a fresh Future on every call. Cancelling it
 leaves other observers alone. Register C<on_complete> and

@@ -1,4 +1,5 @@
 use v5.26;
+use Future;
 use Future::AsyncAwait;
 use Future::IO;
 use Future::Selector;
@@ -14,11 +15,19 @@ async sub app {
 
     return unless $conn->is_connected;
 
+    # Raw Future bookkeeping. Select readiness and consume each result once.
     my ($input, $tick);
+    my $read = sub {
+        $input = $receive->();
+        my $ready = $input->new;
+        $input->on_ready(sub { $ready->done });
+        return $ready;
+    };
     my $loop = (async sub {
         my $selector = Future::Selector->new;
         my $n = 0;
-        $selector->add(data => 'input', f => $input = $receive->());
+        $selector->add(data => 'end', f => $conn->end_future);
+        $selector->add(data => 'input', f => $read->());
         $selector->add(data => 'tick', f => $tick = Future::IO->sleep(1));
 
         while ($conn->is_connected) {
@@ -26,14 +35,16 @@ async sub app {
             last unless $conn->is_connected;
 
             if ($ready{input}) {
-                my $frame = $input->get;
+                my $ready = $input;
+                undef $input;
+                my $frame = $ready->get;
                 return if $frame->{type} eq 'websocket.disconnect';
                 if (defined $frame->{text}) {
                     return 1 if $frame->{text} eq 'bye';
                     await $send->({ type => 'websocket.send', text => "you said: \U$frame->{text}" });
                 }
                 last unless $conn->is_connected;
-                $selector->add(data => 'input', f => $input = $receive->());
+                $selector->add(data => 'input', f => $read->());
             }
 
             if ($ready{tick} && $conn->is_connected) {
@@ -46,15 +57,27 @@ async sub app {
         return 0;
     })->();
 
-    # The loop owns both waits. Release them on success, failure or cancellation.
-    $loop->on_ready(sub {
-        $input->cancel if $input && !$input->is_ready;
+    # The timer is private. A receive wrapper may still owe work.
+    $loop->on_cancel(sub {
         $tick->cancel if $tick && !$tick->is_ready;
+        $input->cancel if $input && !$input->is_ready;
     });
-    my $bye = await $loop;
-    # Input may have failed during the last send, before the peer left.
-    $input->get if $input && $input->is_failed;
-    await $send->({ type => 'websocket.close', code => 1000 }) if $bye && $conn->is_connected;
+    my $ok = eval { await $loop; 1 };
+    my $error = $@;
+    $tick->cancel if $tick && !$tick->is_ready;
+    if ($input) {
+        # An output error may leave a server read parked. Abort wakes it.
+        $conn->abort('output failed') if !$ok && $conn->is_connected && !$input->is_ready;
+        my $read_ok = eval { await $input; 1 };
+        if (!$read_ok) {
+            my $read_error = $@;
+            die $read_error if $ok;
+            warn $read_error;
+        }
+    }
+    die $error unless $ok;
+    return unless $conn->is_connected;
+    await $send->({ type => 'websocket.close', code => 1000 }) if $loop->get;
 }
 
 \&app;

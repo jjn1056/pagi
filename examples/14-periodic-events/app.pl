@@ -31,7 +31,7 @@ use JSON::PP ();
 # (which would only change one scope's copy and silently desync the rest). The
 # hub owns its waiter list and only ever mutates it in place.
 package TickHub {
-    sub new { bless { count => 0, beats => 0, waiters => [] }, shift }
+    sub new { bless { count => 0, beats => 0, waiters => {} }, shift }
 
     sub count { $_[0]{count} }
     sub beats { $_[0]{beats} }
@@ -39,21 +39,26 @@ package TickHub {
     # Subscribe to the next tick: returns a Future that resolves with the new
     # tick count. Non-blocking -- the caller awaits it while others are served.
     sub next_tick {
-        my ($self) = @_;
-        my $f = Future->new;
-        push @{ $self->{waiters} }, $f;
-        return $f;
+        my ($self, $conn) = @_;
+        my $id = ++$self->{serial};
+        my $tick = $self->{waiters}{$id} = Future->new;
+        # Raw Future bookkeeping. Retire this listener without stopping the worker.
+        my $hook = $conn->on_end(sub {
+            my $pending = delete $self->{waiters}{$id} or return;
+            $pending->done(undef);
+        });
+        $tick->on_ready(sub { $hook->remove });
+        return $tick;
     }
 
-    # Publish a tick: advance the counter and wake everyone waiting. We splice
-    # the waiter list (emptying it IN PLACE -- never reassigning the slot) and
-    # iterate the drained copy, so a subscriber that re-subscribes synchronously
-    # when its Future resolves cannot grow the list we are walking.
     sub publish {
         my ($self) = @_;
-        $self->{count}++;
-        my @waiters = splice @{ $self->{waiters} };
-        $_->done($self->{count}) for grep { !$_->is_ready } @waiters;
+        my $count = ++$self->{count};
+        # A reader may resubscribe synchronously. Wake only the old readers.
+        for my $id (keys %{ $self->{waiters} }) {
+            my $tick = delete $self->{waiters}{$id} or next;
+            $tick->done($count) unless $tick->is_ready;
+        }
         return;
     }
 
@@ -132,7 +137,7 @@ async sub handle_http {
         });
 
         while ($conn->is_connected) {
-            my $tick = await $conn->cancel_on_end(sub { $hub->next_tick });
+            my $tick = await $hub->next_tick($conn);
             last unless $conn->is_connected;
 
             await $send->({
@@ -147,22 +152,24 @@ async sub handle_http {
     if (($scope->{path} // '/') eq '/next') {
         # "Listen" for the next tick. Non-blocking -- other requests are served
         # while this one waits.
-        await reply($send, 200, { tick => await $hub->next_tick });
+        my $tick = await $hub->next_tick($conn);
+        await reply($conn, $send, 200, { tick => $tick }) if $conn->is_connected;
     }
     else {
-        await reply($send, 200,
+        await reply($conn, $send, 200,
             { count => $hub->count, beats => $hub->beats,
               hint => 'GET /next to wait for the next tick' });
     }
 }
 
 async sub reply {
-    my ($send, $status, $data) = @_;
+    my ($conn, $send, $status, $data) = @_;
     await $send->({
         type    => 'http.response.start',
         status  => $status,
         headers => [ ['content-type', 'application/json'] ],
     });
+    return unless $conn->is_connected;
     await $send->({
         type => 'http.response.body',
         body => JSON::PP::encode_json($data),

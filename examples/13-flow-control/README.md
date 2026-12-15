@@ -45,8 +45,8 @@ that sleeps between reads.)
 
 ## How it works
 
-The handler waits for each reading with `cancel_on_end`. A disconnect
-cancels the pending reading. The handler awaits each send directly.
+Each simulated reading takes 20 ms. The handler lets it finish and
+checks the connection before using it.
 
 `buffered_amount` reports the bytes queued for the client but not yet on the
 wire. The app skips a send whenever that exceeds half of `high_water_mark`, so it

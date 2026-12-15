@@ -6,17 +6,15 @@ Streams `text/event-stream` data by emitting:
 - `sse.close` only when every event went: a stream cut short does not claim
   to be complete.
 
-## Why wrap the sleep in `cancel_on_end`?
+## What if the client leaves?
 
-The one-second timer stands in for expensive work, such as fetching
-this subscriber’s next update from a remote service. If the subscriber
-leaves, `cancel_on_end` cancels the pending Future and wakes the handler.
-The `is_connected` check alone would prevent the send, but the handler
-would still have to wait for the lookup to finish.
+The handler lets the one-second pause finish, then checks `is_connected`
+before sending. If the client has gone, the handler returns without
+sending another event or closing the stream. Other clients can keep
+running during the pause.
 
-Only wrap work you can safely abandon. Other subscribers may still need
-a shared lookup. The handler awaits each send separately because
-middleware may still need to finish work or report an error.
+If the next tick could be minutes away, see [SSE endings](../21-sse-endings/README.md)
+for how to interrupt the timer on disconnect.
 
 ## Quick Start
 

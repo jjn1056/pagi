@@ -26,11 +26,11 @@ assume any particular loop.
 - `GET /` – returns the current `count` (ticks) and `beats` (the second source)
   immediately.
 - `GET /next` – *listens* for the next tick (long-poll): it calls
-  `$hub->next_tick` to get a `Future` the background source resolves on the next
+  `$hub->next_tick($conn)` to get a `Future` the background source resolves on the next
   tick, and awaits it. Non-blocking, so other requests are served while this one
   waits.
 - `GET /stream` emits one NDJSON line (`{"tick":N}`) per tick. The handler
-  uses `cancel_on_end` for the next tick and awaits each send directly.
+  registers a removable end callback for its next tick and awaits each send directly.
   A disconnect releases the pending subscription. A send that has already
   started can still finish or report an error.
 

@@ -8,7 +8,7 @@ use Future::IO;
 #   /?n=3                  a feed of three ticks, then sse.close
 #   /                      an endless feed: ends when the client or server does
 #   /?n=5&fail=2           the feed's source dies at tick 2
-#   /?every=3              a quiet feed: one tick every 3s (server idle timeout)
+#   /?every=300            a quiet feed: disconnect during the five-minute wait
 #   /?size=65536&every=0   big events, as fast as they go (a client that stops reading)
 #   /?deadline=2           our own limit: give up after 2 seconds
 
@@ -30,19 +30,23 @@ async sub app {
         ? Future::IO->sleep($q{deadline})->on_done(sub { $conn->abort("gave up after $q{deadline}s") })
         : undef;
 
+    # A tick can be minutes away. Wake this handler by cancelling only its
+    # private timer. Leave an in-flight send (including middleware) alone.
+    my $wait;
+    $conn->on_end(sub { $wait->cancel if $wait && !$wait->is_ready });
     my $ticks = 0;
 
     my $ok = eval {
         my $source_failed;
         while ($conn->is_connected && (!$q{n} || $ticks < $q{n})) {
+            $wait = Future::IO->sleep($q{every} // 0.5);
             my $tick = eval {
-                await $conn->cancel_on_end(async sub {
-                    await Future::IO->sleep($q{every} // 0.5);
-                    my $next = $ticks + 1;
-                    die "feed source failed at tick $next\n" if $q{fail} && $next == $q{fail};
-                    return $next;
-                });
+                await $wait;
+                my $next = $ticks + 1;
+                die "feed source failed at tick $next\n" if $q{fail} && $next == $q{fail};
+                $next;
             };
+            last if $wait->is_cancelled && !$conn->is_connected;
             if ($@) {
                 warn "feed failed after $ticks ticks: $@";
                 $source_failed = 1;

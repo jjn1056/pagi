@@ -18,21 +18,19 @@ use Future::IO::Impl::IOAsync;
 {
     package Local::Subscriber;
     sub is_connected { !$_[0]{gone} }
-    sub cancel_on_end {
-        my ($self, $start) = @_;
-        my $read = $self->{read} = $start->();
-        return $read if $read->is_ready;
-        my $result = $self->{wait} = Future->new;
-        $read->on_done(sub { $result->done(@_) });
-        return $result;
-    }
     sub disconnect {
         my ($self) = @_;
         $self->{gone} = 1;
-        return unless $self->{read} && !$self->{read}->is_ready;
-        $self->{read}->cancel;
-        $self->{wait}->done;
+        $_->() for values %{$self->{hooks}};
     }
+    sub end_future { $_[0]{end} ||= Future->new }
+    sub on_end {
+        my ($self, $cb) = @_;
+        my $id = ++$self->{serial};
+        $self->{hooks}{$id} = $cb;
+        return bless [$self->{hooks}, $id], 'Local::Hook';
+    }
+    sub Local::Hook::remove { delete $_[0][0]{$_[0][1]} }
 }
 
 $SIG{ALRM} = sub { die "cookbook test timed out\n" };
@@ -96,9 +94,66 @@ subtest 'Broadcasting events: a client that leaves gets no more events and no cl
         'one event, then nothing: no terminal event after the client left');
 };
 
+subtest 'a long interval owns only its timer' => sub {
+    my $app = recipe('Interrupting a long timer on disconnect');
+    my (@timers, @sent, $conn, $audit);
+    no warnings 'redefine';
+    local *Future::IO::sleep = sub { push @timers, Future->new; return $timers[-1] };
+    my $start = sub {
+        $conn = bless {}, 'Local::Subscriber';
+        @timers = @sent = ();
+        return $app->({ type => 'sse', 'pagi.connection' => $conn },
+            sub { die 'unexpected receive' }, sub {
+                push @sent, $_[0]{type};
+                return $audit if $audit && $_[0]{type} eq 'sse.send';
+                return Future->done;
+            });
+    };
+
+    my $call = $start->();
+    $timers[-1]->done;
+    is scalar keys %{$conn->{hooks}}, 1, 'only the next wait has a registration';
+    $conn->disconnect;
+    ok $timers[-1]->is_cancelled && $call->is_done, 'disconnect wakes the idle handler';
+    is \@sent, [qw(sse.start sse.send)], 'no more events or close';
+    is $conn->{hooks}, {}, 'no retired timer retained';
+
+    $call = $start->();
+    $conn->{gone} = 1; # The end callback has not run yet.
+    $timers[-1]->fail("clock failed\n");
+    is scalar $call->failure, "clock failed\n", 'disconnect does not hide a timer failure';
+    is $conn->{hooks}, {};
+
+    $call = $start->();
+    $conn->{gone} = 1; # The scope ended but its callbacks have yet to run.
+    $timers[-1]->done;
+    ok $call->is_done;
+    is \@sent, ['sse.start'], 'no tick when timer beats end notification';
+    is $conn->{hooks}, {};
+
+    $audit = Future->new;
+    $call = $start->();
+    $timers[-1]->done;
+    $conn->disconnect;
+    $audit->done;
+    ok $call->is_done;
+    is scalar @timers, 1, 'a successful late send cannot start another wait';
+
+    $audit = Future->new;
+    $call = $start->();
+    $timers[-1]->done;
+    is $conn->{hooks}, {}, 'the timer registration is gone before the send';
+    $conn->disconnect;
+    ok !$call->is_ready && !$audit->is_ready, 'send middleware still owns its work';
+    $audit->fail("audit failed\n");
+    is scalar $call->failure, "audit failed\n", 'a late send failure survives';
+    is scalar @timers, 1, 'no second timer';
+};
+
 {
     package Local::Feed;
-    sub next_event { ++$_[0]{pulls}; return shift @{$_[0]{events}} }
+    sub next_event { ++$_[0]{pulls}; return $_[0]{read} = shift @{$_[0]{events}} }
+    sub stop { my $read = $_[0]{read}; $read->done(undef) unless $read->is_ready }
     sub pause { ++$_[0]{paused} }
     sub resume { ++$_[0]{resumed} }
     sub cancel { ++$_[0]{cancelled}; return Future->done }
@@ -137,7 +192,7 @@ for my $exit (qw(audit idle eof)) {
             $audit->done;
             if ($exit eq 'idle') {
                 $conn->disconnect;
-                ok $next->is_cancelled;
+                ok $next->is_done;
             }
             ok $call->is_done;
         }

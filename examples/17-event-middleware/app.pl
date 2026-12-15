@@ -69,6 +69,9 @@ sub with_ticks {
             return { type => 'tick', count => $update->get };
         };
         my $app = Future->call($inner, $scope, $wrapped_receive, $send);
+        # This outermost layer reads directly from the server. Only that
+        # contract lets it discard an unused receive. If another layer
+        # wraps receive, join it instead (examples 18 and 20).
         $app->on_ready(sub {
             for my $wait ($input, $tick, $batch) {
                 $wait->cancel if $wait && !$wait->is_ready;
@@ -89,8 +92,10 @@ my $app = async sub {
         headers => [ ['content-type', 'application/x-ndjson'] ],
     });
 
-    while (1) {
+    my $conn = $scope->{'pagi.connection'};
+    while ($conn->is_connected) {
         my $event = await $receive->();
+        last unless $conn->is_connected;
         if ($event->{type} eq 'tick') {
             await $send->({
                 type => 'http.response.body',

@@ -2,14 +2,17 @@
 
 Upload one number per line. The server replies with the running total and sends progress ticks. EOF stops the timer. A tick already in flight finishes before the summary.
 
-One `Future::Selector` watches one receive and one timer. Incoming traffic
+The raw Future example uses one selector for input, the timer and scope end. Incoming traffic
 leaves the timer running. Ticks leave the receive running, even if middleware
 has taken a message off the wire and is still processing it. Each result
 is consumed once before that source is registered again.
 
 When both are ready the loop handles input first. EOF stops further
 ticks, including a tick ready in that same batch. One loop awaits every
-send and releases pending waits on exit. Errors reach the caller.
+send. The extra bookkeeping at exit cancels the private timer and awaits
+any receive still in middleware. On output failure the handler can abort
+the scope to wake a parked server read. It reports both failures if
+the read also fails.
 
 Requires Perl 5.26 or newer and `Future::Selector`. See the local [cpanfile](cpanfile).
 

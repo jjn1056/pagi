@@ -670,11 +670,15 @@ disconnect B<must> be resolved with that disconnect event, however many are
 pending: the event reports the scope's end, so no waiting receive is left
 behind.
 
-Stop unnecessary work when the scope ends. WWW applications can use
-C<cancel_on_end> for an owned read or timer. Scope end does not cancel
-arbitrary application or middleware awaits. Await sends, required writes
-and cleanup separately and give them their own deadlines. Cancelling a
-Future does not establish that a database transaction rolled back.
+After a short wait, a WWW application can check C<is_connected> before
+starting more work. If the wait could last indefinitely or the application
+needs to stop promptly, use C<on_end> to wake a private reader or timer.
+Ending a scope B<must not> by itself cancel the application Future.
+The application owns the work it accepts. It can stop waiting for a
+shared report while the worker that accepted the job still observes
+its completion. Await sends, required writes and cleanup separately
+and give them their own deadlines. Cancelling a Future does not
+establish that a database transaction rolled back.
 Explicit application cancellation and server shutdown deadlines still
 apply. Servers must clean up promptly once the application finishes.
 

@@ -39,7 +39,7 @@ async sub app {
     my ($sent, $skipped, $iter) = (0, 0, 0);
 
     while ($conn->is_connected) {
-        my $reading = await $conn->cancel_on_end(\&current_reading);
+        my $reading = await current_reading();
         last unless $conn->is_connected;
         $iter++;
 

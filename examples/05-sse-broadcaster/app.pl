@@ -22,9 +22,8 @@ async sub app {
     );
 
     for my $msg (@events) {
-        # The sleep stands in for an expensive lookup just for this subscriber.
-        # If they disconnect, cancel the wait because no one needs the result.
-        await $conn->cancel_on_end(sub { Future::IO->sleep(1) });
+        return unless $conn->is_connected;
+        await Future::IO->sleep(1);
         return unless $conn->is_connected;
         await $send->({ type => 'sse.send', %$msg });
     }

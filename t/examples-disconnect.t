@@ -19,23 +19,17 @@ alarm 20;
     sub end {
         my ($self, $reason) = @_;
         $self->{gone} = $reason || 'client_closed';
-        my $active = delete $self->{active} or return;
-        $active->[0]->cancel;
-        $active->[1]->done;
+        $_->() for values %{$self->{hooks}};
+        $self->{end}->done($self->{gone}) if $self->{end};
     }
-    sub cancel_on_end {
-        my ($self, $factory) = @_;
-        return Future->done if $self->{gone};
-        my $work = $factory->();
-        my $call = Future->new;
-        $self->{active} = [$work, $call];
-        $work->on_ready(sub {
-            delete $self->{active};
-            $_[0]->on_ready($call) unless $_[0]->is_cancelled;
-        });
-        $call->on_cancel(sub { $work->cancel });
-        return $call;
+    sub end_future { $_[0]{end} ||= Future->new }
+    sub on_end {
+        my ($self, $cb) = @_;
+        my $id = ++$self->{serial};
+        $self->{hooks}{$id} = $cb;
+        return bless [$self->{hooks}, $id], 'Local::Hook';
     }
+    sub Local::Hook::remove { delete $_[0][0]{$_[0][1]} }
 }
 
 my %apps;
@@ -80,6 +74,27 @@ sub run_app {
 sub types { [map { $_->{type} } @events] }
 sub tick { $timers[-1]->done }
 
+subtest 'the mini-framework route owns the timer and suppresses a late reply' => sub {
+    my $app = do "$FindBin::Bin/../examples/mini-framework/app.pl" or die $@ || $!;
+    for my $leave (0, 1) {
+        my $connection = bless {}, 'Local::Connection';
+        my @sent;
+        my $call = $app->({type => 'http', method => 'GET', path => '/slow/3',
+            'pagi.connection' => $connection}, sub { die 'unexpected receive' },
+            sub { push @sent, $_[0]; Future->done });
+        ok !$call->is_ready;
+        if ($leave) {
+            $connection->end;
+            ok $timers[-1]->is_cancelled;
+            is \@sent, [];
+        } else {
+            tick();
+            is $sent[-1]{body}, "Waited 3s without blocking another request.\n";
+        }
+        ok $call->is_done;
+    }
+};
+
 subtest '02 owns a wrapped data send and rechecks before trailers' => sub {
     my $app = run_app('02', 2);
     is types(), [qw(http.response.start http.response.body)], 'first chunk without a request event';
@@ -115,14 +130,24 @@ subtest '04 echoes bytes and empty text, bye sends one Close' => sub {
     like $warnings[0], qr/goodbye/;
 };
 
-subtest '05 cancels only its idle timer' => sub {
-    my $app = run_app('05');
-    tick();
-    $conn->end;
-    ok $timers[-1]->is_cancelled;
-    ok $app->is_done;
-    is types(), [qw(sse.start sse.send)];
-    $app = run_app('05', 2);
+for my $id (qw(02 05 13)) {
+    subtest "$id lets the short wait finish and sends nothing after disconnect" => sub {
+        my $app = run_app($id);
+        tick() unless $id eq '02';  # HTTP sends the first chunk immediately.
+        my $expected = $id eq '02' ? [qw(http.response.start http.response.body)]
+                                   : [qw(sse.start sse.send)];
+        is types(), $expected;
+        ok !$input, 'no receive for disconnect detection';
+        $conn->end;
+        ok !$timers[-1]->is_ready && !$app->is_ready, 'the current wait continues';
+        tick() unless $timers[-1]->is_ready;
+        ok $app->is_done;
+        is types(), $expected, 'no more data or terminal event';
+    };
+}
+
+subtest '05 observes a send failure after disconnect' => sub {
+    my $app = run_app('05', 2);
     tick();
     $conn->end;
     ok !$app->is_ready;
@@ -131,14 +156,13 @@ subtest '05 cancels only its idle timer' => sub {
     is types(), [qw(sse.start sse.send)];
 };
 
-subtest '13 stops the next reading without consuming SSE input' => sub {
-    my $app = run_app('13');
-    tick();
-    is types(), [qw(sse.start sse.send)];
-    ok !$input, 'no receive for disconnect detection';
+subtest '21 interrupts a long private timer on disconnect' => sub {
+    my $app = run_app('21', 0, 'every=300');
     $conn->end;
     ok $timers[-1]->is_cancelled;
     ok $app->is_done;
+    is types(), ['sse.start'];
+    like $warnings[0], qr/client_closed/;
 };
 
 subtest '18 input across a held tick and one owner of Close' => sub {
