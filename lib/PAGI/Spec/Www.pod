@@ -920,14 +920,22 @@ Sequential>);
 step 4's callback delivery follows the deferral rule above and MAY run after the
 handler returns.
 
-B<Exceptions after the terminal event.> Delivery defines completion: an
-exception raised by the application B<after> its response reached the
-terminal event (the final body, a C<file>/C<fh> body, or the final
+=head3 Exceptions after the scope ends
+
+Delivery defines completion: an exception raised by the
+application B<after> its response reached the terminal event (the
+final body, a C<file>/C<fh> body, or the final
 trailers) does not un-complete the request. The server MUST still treat
 the request as completed — C<on_complete> fires, C<disconnect_reason()>
 stays C<undef> — and SHOULD log the exception at error level as an
 operational event. The server MAY close the connection afterwards rather
 than reuse it; the delivered response is unaffected either way.
+
+If the scope has already ended abnormally and the application's Future
+subsequently fails with an exception, the server SHOULD log that exception
+at error level. This applies to HTTP, SSE and WebSocket, including scopes
+ended by C<abort>. The server MUST preserve the recorded outcome and MUST NOT
+attempt further protocol recovery for that scope because of the exception.
 
 =head3 Meaning per scope
 
@@ -1817,9 +1825,9 @@ C<pagi.connection> object; it makes B<no> judgment about whether a response is
 An application that does not handle the C<http> scope may decline by raising an
 exception, which the server treats identically -- the same C<500> backstop.
 
-If the client has B<already disconnected> (see L</Disconnect - C<receive> event>),
-this is not an application error: the server MUST NOT synthesize a C<500> and MUST
-NOT log an error.
+If the client has already disconnected, the server MUST NOT synthesize a
+C<500> response or log an error for the absence of a response. If the
+application fails, see L</Exceptions after the scope ends>.
 
 =head3 Application Left a Response Incomplete
 
@@ -1914,10 +1922,10 @@ SHOULD log the event at error level.
 
 =back
 
-As with L</Application Produced No Response>, if the client had B<already
-disconnected> before the application's Future resolved, this is not an
-application error: the request already ended abnormally with its own
-disconnect reason, and the server MUST NOT log an incomplete-response error.
+If the client disconnected before the application's Future settled, the
+server MUST NOT log an incomplete-response error. The scope has already
+ended with its own disconnect reason. If the application fails, see
+L</Exceptions after the scope ends>.
 
 B<The application side of the same rule.> An application that stops early
 because its client disconnected B<MUST NOT> send the terminal event to
