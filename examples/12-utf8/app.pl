@@ -27,19 +27,11 @@ use Encode qw(decode_utf8 encode_utf8);
 #
 # =============================================================================
 
-my $app = async sub  {
-        my ($scope, $receive, $send) = @_;
-  
+my $app = async sub {
+    my ($scope, $receive, $send) = @_;
+
     die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'http';
-    
-    # Collect request body
-    my $body = '';
-    while (1) {
-        my $message = await $receive->();
-        $body .= $message->{body} // '';
-        last unless $message->{more};
-    }
-    
+
     my $echo = '';
     my $source = '';
     
@@ -49,14 +41,23 @@ my $app = async sub  {
         $source = 'path';
     }
     # 2. QUERY STRING: ?text={value}
-    elsif (length($scope->{query_string} // '') && $scope->{query_string} =~ /text=([^&]*)/) {
+    elsif (($scope->{query_string} // '') =~ /text=([^&]*)/) {
         $echo = _uri_decode($1);
         $source = 'query string';
     }
     # 3. POST BODY: text={value}
-    elsif (length $body && $body =~ /text=(.*)/) {
-        $echo = _uri_decode($1);
-        $source = 'POST body';
+    elsif ($scope->{method} eq 'POST') {
+        my $body = '';
+        while (1) {
+            my $event = await $receive->();
+            return if $event->{type} eq 'http.disconnect';
+            $body .= $event->{body} // '';
+            last unless $event->{more};
+        }
+        if ($body =~ /text=(.*)/) {
+            $echo = _uri_decode($1);
+            $source = 'POST body';
+        }
     }
     
     # Build echo section

@@ -3,8 +3,7 @@ use warnings;
 use Future::AsyncAwait;
 use Future::IO;
 
-# SSE with run_until_end: events go out inside it; sse.close goes out after
-# it, only if the client is still connected. Query parameters pick a case:
+# Only the next tick is disposable. Query parameters pick a case:
 #
 #   /?n=3                  a feed of three ticks, then sse.close
 #   /                      an endless feed: ends when the client or server does
@@ -33,46 +32,42 @@ async sub app {
 
     my $ticks = 0;
 
-    # The eval is optional. Without it, a failure in the work escapes the
-    # app, and the server logs it and ends the stream without sse.close.
-    # It's here only to show a failure message of the app's own choosing.
     my $ok = eval {
-        await $conn->run_until_end(async sub {
-            while (!$q{n} || $ticks < $q{n}) {
-                await Future::IO->sleep($q{every} // 0.5);
-                die "feed source failed at tick " . ($ticks + 1) . "\n" if $q{fail} && $ticks + 1 == $q{fail};
-                $ticks++;
-                await $send->({ type => 'sse.send', event => 'tick',
-                                data => $q{size} ? 'x' x $q{size} : $ticks });
+        my $source_failed;
+        while ($conn->is_connected && (!$q{n} || $ticks < $q{n})) {
+            my $tick = eval {
+                await $conn->cancel_on_end(async sub {
+                    await Future::IO->sleep($q{every} // 0.5);
+                    my $next = $ticks + 1;
+                    die "feed source failed at tick $next\n" if $q{fail} && $next == $q{fail};
+                    return $next;
+                });
+            };
+            if ($@) {
+                warn "feed failed after $ticks ticks: $@";
+                $source_failed = 1;
+                await $send->({ type => 'sse.send', event => 'error', data => 'feed unavailable' })
+                    if $conn->is_connected;
+                last;
             }
-        });
+            last unless $conn->is_connected;
+            $ticks = $tick;
+            await $send->({ type => 'sse.send', event => 'tick',
+                            data => $q{size} ? 'x' x $q{size} : $ticks });
+        }
+        if ($conn->is_connected) {
+            await $send->({ type => 'sse.close' });
+            warn "feed completed: $ticks ticks\n" unless $source_failed;
+        } else {
+            my $why = $conn->disconnect_reason;
+            $why .= " ($_)" for grep { defined } $conn->disconnect_detail;
+            warn "feed ended after $ticks ticks: $why\n";
+        }
         1;
     };
-    $deadline->cancel if $deadline;
-
-    # The work failed while the client may still be there: say so, in the
-    # feed's own terms, and close.
-    unless ($ok) {
-        warn "feed failed after $ticks ticks: $@";
-        if ($conn->is_connected) {
-            await $send->({ type => 'sse.send', event => 'error', data => 'feed unavailable' });
-            await $send->({ type => 'sse.close' });
-        }
-        return;
-    }
-
-    # The scope ended first. An SSE client can't close politely, so a reason
-    # is always set: the client left, a server limit, shutdown, or our abort.
-    unless ($conn->is_connected) {
-        my $why = $conn->disconnect_reason;
-        $why .= " ($_)" for grep { defined } $conn->disconnect_detail;
-        warn "feed ended after $ticks ticks: $why\n";
-        return;    # no sse.close
-    }
-
-    # The feed ran to its end with the client still there.
-    await $send->({ type => 'sse.close' });
-    warn "feed completed: $ticks ticks\n";
+    my $error = $@;
+    $deadline->cancel if $deadline && !$deadline->is_ready;
+    die $error unless $ok;
 }
 
-\&app;  # Return coderef when loaded via do
+\&app;

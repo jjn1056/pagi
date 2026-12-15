@@ -1,17 +1,7 @@
 use strict;
 use warnings;
 use Future::AsyncAwait;
-use JSON::MaybeXS (); # for pretty output (optional)
-
-async sub drain_body {
-    my ($receive) = @_;
-
-    while (1) {
-        my $event = await $receive->();
-        last if $event->{type} ne 'http.request';
-        last unless $event->{more};
-    }
-}
+use JSON::MaybeXS ();
 
 async sub app {
     my ($scope, $receive, $send) = @_;
@@ -32,7 +22,6 @@ async sub app {
     }
 
     die "Unsupported scope type: $scope->{type}" unless $scope->{type} eq 'http';
-    await drain_body($receive);
 
     my $tls = $scope->{extensions}{tls};
     my $body;

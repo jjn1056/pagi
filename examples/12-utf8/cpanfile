@@ -1,0 +1,3 @@
+requires 'perl', '5.024';
+requires 'Future::AsyncAwait';
+requires 'PAGI::Server';

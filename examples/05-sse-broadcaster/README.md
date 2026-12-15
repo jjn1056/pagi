@@ -3,12 +3,24 @@
 Streams `text/event-stream` data by emitting:
 - `sse.start` (replaces `http.response.start` for SSE).
 - Multiple `sse.send` events with UTF-8 text payloads.
-- The events run in `$conn->run_until_end`, so the stream stops at its next
-  wait when the client leaves.
 - `sse.close` only when every event went: a stream cut short does not claim
   to be complete.
 
+## Why wrap the sleep in `cancel_on_end`?
+
+The one-second timer stands in for expensive work, such as fetching
+this subscriber’s next update from a remote service. If the subscriber
+leaves, `cancel_on_end` cancels the pending Future and wakes the handler.
+The `is_connected` check alone would prevent the send, but the handler
+would still have to wait for the lookup to finish.
+
+Only wrap work you can safely abandon. Other subscribers may still need
+a shared lookup. The handler awaits each send separately because
+middleware may still need to finish work or report an error.
+
 ## Quick Start
+
+Run the [handler](app.pl) from the PAGI root.
 
 **1. Start the server:**
 

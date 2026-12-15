@@ -1,14 +1,7 @@
 use strict;
 use warnings;
 use Future::AsyncAwait;
-
-# Try to load Future::IO for loop-agnostic sleep, fall back to immediate if not available
-my $HAS_FUTURE_IO = eval { require Future::IO; 1 };
-
-sub maybe_sleep {
-    my ($seconds) = @_;
-    return $HAS_FUTURE_IO ? Future::IO->sleep($seconds) : Future->done;
-}
+use Future::IO;
 
 async sub app {
     my ($scope, $receive, $send) = @_;
@@ -28,14 +21,13 @@ async sub app {
         { event => 'done', data => 'finished' },
     );
 
-    # Send the events while the client is connected. If it leaves, the work
-    # is cancelled at its next await.
-    await $conn->run_until_end(async sub {
-        for my $msg (@events) {
-            await maybe_sleep(1);
-            await $send->({ type => 'sse.send', %$msg });
-        }
-    });
+    for my $msg (@events) {
+        # The sleep stands in for an expensive lookup just for this subscriber.
+        # If they disconnect, cancel the wait because no one needs the result.
+        await $conn->cancel_on_end(sub { Future::IO->sleep(1) });
+        return unless $conn->is_connected;
+        await $send->({ type => 'sse.send', %$msg });
+    }
 
     # A finite stream ends with sse.close, sent only to a client that is
     # still there: a stream cut short does not claim to be complete.

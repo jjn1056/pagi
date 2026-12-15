@@ -30,6 +30,8 @@ Thank you, Matt. The Perl community misses you.
 =head1 SYNOPSIS
 
     # Raw PAGI application
+    use v5.24;
+    use warnings;
     use Future::AsyncAwait;
 
     async sub app {
@@ -49,6 +51,8 @@ Thank you, Matt. The Perl community misses you.
             more => 0,
         });
     }
+
+    \&app;
 
 =head1 DESCRIPTION
 
@@ -257,9 +261,26 @@ client (e.g., request body chunks, WebSocket messages).
 =item C<$send>
 
 Async coderef that takes an event hashref and returns a Future. Used to send
-responses back to the client.
+responses back to the client. Await the complete send, including any
+middleware work. Success alone does not establish client delivery.
 
 =back
+
+Once the SSE stream has started, use C<cancel_on_end> to stop an idle
+read when the client leaves. Await the send separately so the application
+sees any error from middleware.
+
+    use v5.40;
+    use Future::AsyncAwait;
+
+    async sub send_next ($scope, $send, $feed) {
+        my $conn = $scope->{'pagi.connection'};
+        my $text = await $conn->cancel_on_end(sub { $feed->next_text });
+        return unless $conn->is_connected && defined $text;
+        await $send->({ type => 'sse.send', data => $text });
+    }
+
+See L<PAGI::Spec::Www/Connection Object Interface> and L<PAGI::Cookbook>.
 
 =head2 Scope Types
 
@@ -319,6 +340,8 @@ C<Content-Length> based on byte length.
 Here is what that means for an application that decodes a query parameter
 and answers in UTF-8 text:
 
+    use v5.24;
+    use warnings;
     use Future::AsyncAwait;
     use Encode qw(encode decode);
     use URI::Escape qw(uri_unescape);
@@ -356,6 +379,7 @@ and answers in UTF-8 text:
         });
     }
 
+    \&app;
 
 =head1 QUICK START
 

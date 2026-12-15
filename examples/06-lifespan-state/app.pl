@@ -21,17 +21,10 @@ async sub handle_lifespan {
 }
 
 async sub handle_http {
-    my ($scope, $receive, $send) = @_;
+    my ($scope, $send) = @_;
 
     my $state = $scope->{state} // {};
     my $greeting = $state->{greeting} // 'Hello';
-
-    # Drain the request body (if any)
-    while (1) {
-        my $event = await $receive->();
-        last if $event->{type} ne 'http.request';
-        last unless $event->{more};
-    }
 
     await $send->({
         type    => 'http.response.start',
@@ -46,7 +39,7 @@ async sub app {
     my ($scope, $receive, $send) = @_;
 
     return await handle_lifespan($scope, $receive, $send) if $scope->{type} eq 'lifespan';
-    return await handle_http($scope, $receive, $send)      if $scope->{type} eq 'http';
+    return await handle_http($scope, $send) if $scope->{type} eq 'http';
     die "Unsupported scope type: $scope->{type}";
 }
 

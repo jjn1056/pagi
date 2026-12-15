@@ -1,14 +1,15 @@
 # 02 – Streaming Response with Disconnect Handling
 
 Shows how to:
-- Drain the incoming `http.request` body (if any) before replying.
+- Start streaming immediately without reading the request body.
 - Send multiple `http.response.body` chunks with `more => 1`.
 - Emit `http.response.trailers` when `trailers => 1` was advertised.
-- Run the body in `$conn->run_until_end`, so it stops at its next wait when
-  the client leaves, and send the end of the body and the trailer only when
-  the body finished: a response cut short does not claim to be complete.
+- Cancel only the sleep. Await each chunk and recheck after the final body
+  before sending trailers.
 
 ## Quick Start
+
+Run the [handler](app.pl) from the PAGI root.
 
 **1. Start the server:**
 

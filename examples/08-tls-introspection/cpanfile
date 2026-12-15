@@ -1,0 +1,6 @@
+requires 'perl', '5.024';
+requires 'Future::AsyncAwait';
+requires 'IO::Async::SSL', '0.25';
+requires 'IO::Socket::SSL', '2.074';
+requires 'JSON::MaybeXS';
+requires 'PAGI::Server';

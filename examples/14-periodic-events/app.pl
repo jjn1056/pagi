@@ -1,5 +1,5 @@
-use strict;
-use warnings;
+use v5.26;
+use Future;
 use Future::AsyncAwait;
 use Future::IO;
 use Future::Selector;
@@ -53,7 +53,7 @@ package TickHub {
         my ($self) = @_;
         $self->{count}++;
         my @waiters = splice @{ $self->{waiters} };
-        $_->done($self->{count}) for @waiters;
+        $_->done($self->{count}) for grep { !$_->is_ready } @waiters;
         return;
     }
 
@@ -76,69 +76,49 @@ async sub handle_lifespan {
     }
     await $send->({ type => 'lifespan.startup.complete' });
 
-    # Two independent background sources on ONE Future::Selector. The ticker
-    # publishes to the hub every $INTERVAL seconds (waking /next and /stream); the
-    # heartbeat just advances a counter every $HEARTBEAT seconds. Future::IO->sleep
-    # names no event loop -- it runs on whatever loop the server uses. The selector
-    # multiplexes both, holds their futures (so nothing needs an `our`), and if
-    # either source fails, $selector->run fails and the error surfaces.
-    my $INTERVAL  = 2;
-    my $HEARTBEAT = 5;
-    my $selector  = Future::Selector->new;
-    $selector->add(
-        data => 'ticker',
-        gen  => async sub {
-            await Future::IO->sleep($INTERVAL);
-            $hub->publish;
-            return;
-        },
-    );
-    $selector->add(
-        data => 'heartbeat',
-        gen  => async sub {
-            await Future::IO->sleep($HEARTBEAT);
-            $hub->beat;
-            return;
-        },
-    );
+    # The two timers belong to the worker. A request only owns its
+    # subscription to the next tick, so losing a request stops neither timer.
+    my ($ticker, $heartbeat);
+    my $sources = (async sub {
+        my $selector = Future::Selector->new;
+        $selector->add(data => 'tick', f => $ticker = Future::IO->sleep(2));
+        $selector->add(data => 'beat', f => $heartbeat = Future::IO->sleep(5));
+        while (1) {
+            my %ready = await $selector->select;
+            if ($ready{tick}) {
+                $hub->publish;
+                $selector->add(data => 'tick', f => $ticker = Future::IO->sleep(2));
+            }
+            if ($ready{beat}) {
+                $hub->beat;
+                $selector->add(data => 'beat', f => $heartbeat = Future::IO->sleep(5));
+            }
+        }
+    })->();
 
-    # Run the source until shutdown. wait_any resolves when shutdown arrives
-    # (cancelling the selector); if a source fails, wait_any fails and the error
-    # propagates out of this handler for the server to log.
+    $sources->on_ready(sub {
+        $ticker->cancel if $ticker && !$ticker->is_ready;
+        $heartbeat->cancel if $heartbeat && !$heartbeat->is_ready;
+    });
+
+    # On shutdown the worker has finished with both timers.
     my $shutdown = (async sub {
         while (1) {
             my $event = await $receive->();
             return if $event->{type} eq 'lifespan.shutdown';
         }
     })->();
-    await Future->wait_any($shutdown, $selector->run);
+    await Future->wait_any($shutdown, $sources);
 
     await $send->({ type => 'lifespan.shutdown.complete' });
 }
 
-# Resolve as soon as ANY of the given futures is ready, leaving them all intact.
-# (Future->wait_any cancels the losers. Cancelling a receive is harmless, but
-# the one below watches for the client leaving for the whole stream, so we
-# just watch each with on_ready.)
-async sub await_either {
-    my @futures = @_;
-    my $first = Future->new;
-    $_->on_ready(sub { $first->done unless $first->is_ready }) for @futures;
-    await $first;
-    return;
-}
-
 async sub handle_http {
-    my ($scope, $receive, $send) = @_;
+    my ($scope, $send) = @_;
 
+    my $conn = $scope->{'pagi.connection'};
+    return unless $conn->is_connected;
     my $hub = $scope->{state}{ticks};
-
-    # Drain the request body.
-    while (1) {
-        my $event = await $receive->();
-        last if $event->{type} ne 'http.request';
-        last unless $event->{more};
-    }
 
     if (($scope->{path} // '/') eq '/stream') {
         # A long-running stream driven by events OUTSIDE this handler: each tick
@@ -151,17 +131,10 @@ async sub handle_http {
             headers => [ ['content-type', 'application/x-ndjson'] ],
         });
 
-        # The in-handler multiplex (the "level 2" idiom): await the next tick OR a
-        # client disconnect, whichever comes first, so a disconnect stops the
-        # stream promptly. We race with await_either rather than Future->wait_any
-        # so that one receive watches for the disconnect the whole time;
-        # wait_any would cancel it on every tick and need a new one each time.
-        my $disconnect = $receive->();
-        while (1) {
-            my $tick_f = $hub->next_tick;
-            await await_either($disconnect, $tick_f);
-            last if $disconnect->is_ready;      # client gone -- stop the stream
-            my $tick = $tick_f->get;
+        while ($conn->is_connected) {
+            my $tick = await $conn->cancel_on_end(sub { $hub->next_tick });
+            last unless $conn->is_connected;
+
             await $send->({
                 type => 'http.response.body',
                 body => qq({"tick":$tick}\n),
@@ -201,7 +174,7 @@ my $app = async sub {
     my ($scope, $receive, $send) = @_;
 
     return await handle_lifespan($scope, $receive, $send) if $scope->{type} eq 'lifespan';
-    return await handle_http($scope, $receive, $send)     if $scope->{type} eq 'http';
+    return await handle_http($scope, $send) if $scope->{type} eq 'http';
 
     # Decline any other scope by raising -- the canonical PAGI idiom.
     die "Unsupported scope type: $scope->{type}";

@@ -21,5 +21,6 @@ Visit http://localhost:5000/
 
 - `$scope->{path}` is already UTF-8 decoded
 - Query strings and bodies arrive as bytes - app must decode
+- The app reads the POST body only when the path and query supply no text.
 - Response bodies must be `encode_utf8()` before sending
 - `Content-Length` must be byte length, not character count

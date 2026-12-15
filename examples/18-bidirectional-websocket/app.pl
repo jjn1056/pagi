@@ -1,23 +1,7 @@
-use strict;
-use warnings;
-use Future;
+use v5.26;
 use Future::AsyncAwait;
 use Future::IO;
-
-# Bidirectional WebSocket: send AND receive at the same time.
-#
-# After accepting, the handler runs TWO concurrent branches on the one
-# connection:
-#
-#   - incoming: read client messages and echo them back (uppercased)
-#   - outgoing: push an unsolicited server "tick" every second, unprompted
-#
-# Both run at once -- $receive and $send are independent -- so the client sees
-# server ticks interleaved with echoes of whatever it types. This is the
-# tree-of-futures idea applied to one connection: a node with two branches the
-# loop turns concurrently, joined with wait_any, inside run_until_end on the
-# connection object. When the client leaves, the server ends the scope and
-# cancels both branches.
+use Future::Selector;
 
 async sub app {
     my ($scope, $receive, $send) = @_;
@@ -28,36 +12,49 @@ async sub app {
     return unless $event->{type} eq 'websocket.connect';    # or the client left during the handshake
     await $send->({ type => 'websocket.accept' });
 
-    # Branch 1: receive client messages, echo them back (uppercased for fun).
-    my $incoming = async sub {
-        while (1) {
-            my $frame = await $receive->();
-            last if $frame->{type} eq 'websocket.disconnect';
-            next unless $frame->{type} eq 'websocket.receive' && defined $frame->{text};
-            await $send->({ type => 'websocket.send', text => "you said: \U$frame->{text}" });
-        }
-    };
+    return unless $conn->is_connected;
 
-    # Branch 2: push a server tick every second -- without waiting to be asked.
-    my $outgoing = async sub {
+    my ($input, $tick);
+    my $loop = (async sub {
+        my $selector = Future::Selector->new;
         my $n = 0;
-        while (1) {
-            await Future::IO->sleep(1);
-            $n++;
-            await $send->({ type => 'websocket.send', text => "server tick #$n" });
-        }
-    };
+        $selector->add(data => 'input', f => $input = $receive->());
+        $selector->add(data => 'tick', f => $tick = Future::IO->sleep(1));
 
-    # Run both directions at once, while the client is connected. The branches
-    # start inside run_until_end, so the client leaving cancels both. wait_any
-    # cancels the loser too: a disconnect ends `incoming`, and the `outgoing`
-    # tick-loop goes with it. (Contrast the receive-multiplex in examples
-    # 14/17, which keep one live $receive across ticks with an on_ready race.
-    # Here the losers are our own branches, so cancelling is the goal.)
-    #
-    # Only the client ends this session, so there is no ending to send after
-    # the call: by then the socket has closed.
-    await $conn->run_until_end(sub { Future->wait_any($incoming->(), $outgoing->()) });
+        while ($conn->is_connected) {
+            my %ready = await $selector->select;
+            last unless $conn->is_connected;
+
+            if ($ready{input}) {
+                my $frame = $input->get;
+                return if $frame->{type} eq 'websocket.disconnect';
+                if (defined $frame->{text}) {
+                    return 1 if $frame->{text} eq 'bye';
+                    await $send->({ type => 'websocket.send', text => "you said: \U$frame->{text}" });
+                }
+                last unless $conn->is_connected;
+                $selector->add(data => 'input', f => $input = $receive->());
+            }
+
+            if ($ready{tick} && $conn->is_connected) {
+                ++$n;
+                await $send->({ type => 'websocket.send', text => "server tick #$n" });
+                last unless $conn->is_connected;
+                $selector->add(data => 'tick', f => $tick = Future::IO->sleep(1));
+            }
+        }
+        return 0;
+    })->();
+
+    # The loop owns both waits. Release them on success, failure or cancellation.
+    $loop->on_ready(sub {
+        $input->cancel if $input && !$input->is_ready;
+        $tick->cancel if $tick && !$tick->is_ready;
+    });
+    my $bye = await $loop;
+    # Input may have failed during the last send, before the peer left.
+    $input->get if $input && $input->is_failed;
+    await $send->({ type => 'websocket.close', code => 1000 }) if $bye && $conn->is_connected;
 }
 
-\&app;  # Return coderef when loaded via do
+\&app;
