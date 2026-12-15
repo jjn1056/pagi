@@ -244,10 +244,10 @@ A borrowed feed may serve other clients. Stop only your subscription.
 
     async sub send_next ($scope, $send, $feed) {
         my $conn = $scope->{'pagi.connection'};
-        my $hook = $conn->on_end(sub { $feed->stop });
+        my $registration = $conn->on_end(sub { $feed->stop });
         my $event = eval { await $feed->next_item };
         my $error = $@;
-        $hook->remove;
+        $registration->remove;
         die $error if $error;
         return unless $conn->is_connected && defined $event;
         await $send->({ type => 'sse.send', data => $event });
@@ -288,10 +288,10 @@ the final result, even when there is nobody left to receive it.
 
     # In a separate preview handler
     my $job = $reports->start_preview;
-    my $hook = $conn->on_end(sub { $job->stop });
+    my $registration = $conn->on_end(sub { $job->stop });
     my $result = eval { await $job->finished };
     my $error = $@;
-    $hook->remove;
+    $registration->remove;
     die $error if $error;
     return unless $conn->is_connected;
 
@@ -489,8 +489,8 @@ for each pause, so this handler can safely cancel it.
         return 0 unless $conn->is_connected;
 
         my $timer = Future::IO->sleep($seconds);
-        my $hook = $conn->on_end(sub { $timer->cancel unless $timer->is_ready });
-        $timer->on_ready(sub { $hook->remove });
+        my $registration = $conn->on_end(sub { $timer->cancel unless $timer->is_ready });
+        $timer->on_ready(sub { $registration->remove });
 
         my $ok = eval { await $timer; 1 };
         my $error = $@;
@@ -680,7 +680,7 @@ to pause and resume the source:
         my $conn = $scope->{'pagi.connection'};
         return unless $conn->is_connected;
         my $feed = subscribe_to_feed();
-        my $hook = $conn->on_end(sub { $feed->stop });
+        my $registration = $conn->on_end(sub { $feed->stop });
         my $ok = eval {
             if (my $transport = $scope->{'pagi.transport'}) {
                 $transport->on_high_water(sub { $feed->pause  if $feed });
@@ -696,7 +696,7 @@ to pause and resume the source:
             1;
         };
         my $error = $@;
-        $hook->remove;
+        $registration->remove;
         my $subscription = $feed;
         undef $feed;     # the transport callbacks no longer own the subscription
         my $released = eval { await $subscription->cancel; 1 };
@@ -905,14 +905,15 @@ handles a departure.
         my $pending = delete $job->{waiting}{$id} or return;
         $pending->done(0);
     };
-    my $hook = $conn->on_end($leave);
+    my $registration = $conn->on_end($leave);
 
 The deadline can call the same code. Delete the entry first because
 C<done> can resume the handler immediately. When the batch finishes,
 the worker wakes each remaining viewer with C<done(1)>. This lets a
 viewer tell a successful report with zero matches from an expired wait.
-The handler removes its hook, retires its timer and checks the connection
-before sending. Any send already in progress still runs to completion.
+The handler calls C<< $registration->remove >>, retires its timer and
+checks the connection before sending. Any send already in progress still
+runs to completion.
 
 Try the duplicate ticket with both viewers disconnected. The child
 rolls back and counts the remaining sales. The worker reaps the child,

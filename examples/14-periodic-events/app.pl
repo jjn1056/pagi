@@ -43,11 +43,11 @@ package TickHub {
         my $id = ++$self->{serial};
         my $tick = $self->{waiters}{$id} = Future->new;
         # Raw Future bookkeeping. Retire this listener without stopping the worker.
-        my $hook = $conn->on_end(sub {
+        my $registration = $conn->on_end(sub {
             my $pending = delete $self->{waiters}{$id} or return;
             $pending->done(undef);
         });
-        $tick->on_ready(sub { $hook->remove });
+        $tick->on_ready(sub { $registration->remove });
         return $tick;
     }
 

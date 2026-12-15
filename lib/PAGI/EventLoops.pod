@@ -396,11 +396,11 @@ next tick. This is the raw Future version from the example.
             my $id = ++$self->{serial};
             my $tick = $self->{waiters}{$id} = Future->new;
             # Retire this listener without stopping either worker timer.
-            my $hook = $conn->on_end(sub {
+            my $registration = $conn->on_end(sub {
                 my $pending = delete $self->{waiters}{$id} or return;
                 $pending->done(undef);
             });
-            $tick->on_ready(sub { $hook->remove });
+            $tick->on_ready(sub { $registration->remove });
             return $tick;
         }
 

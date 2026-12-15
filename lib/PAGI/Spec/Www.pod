@@ -529,30 +529,22 @@ C<< Future->wait_any >> -- MUST NOT affect the server's disconnect
 handling or any other Future this method returned. After a clean end the
 Future never resolves (C<end_future> observes both outcomes).
 
-B<C<on_end($callback)>> - Registers a callback invoked once when the scope
-reaches its terminal outcome, B<clean or abnormal>. Exactly one terminal
-outcome occurs for a scope, and C<on_end> observes whichever it was, so a
-consumer that must act on either ending -- subscription cleanup, a framework's
-close hook -- registers it instead of both C<on_complete> and C<on_disconnect>.
-The callback receives C<($reason, $detail)>: C<$reason> is the
-C<disconnect_reason> token on an abnormal end and C<undef> on a clean end;
-the full terminal record (including a WebSocket's C<close_code>/C<close_reason>)
-is read from the object, which is immutable once terminal. Registration,
-ordering, exception isolation, and reference release match C<on_disconnect> and
-C<on_complete>.
+B<C<on_end($callback)>> - Registers a callback that runs once when the
+scope ends, B<cleanly or abnormally>. If a subscription lasts for the
+whole stream, register once and ignore the return value.
 
-C<on_end> MUST return a registration object with a synchronous C<remove>
-method. Ignoring or dropping the handle leaves the callback registered.
-C<remove> MUST release the callback and prevent its invocation if it has
-not started, even during deferred delivery or when an earlier callback
-removes a later one. Repeated removal and removal after invocation are
-no-ops. When the scope has already ended, C<on_end> MUST invoke the callback
-immediately and return an inert registration. Storage for registrations MUST stay
-proportional to the number still active.
+    $conn->on_end(sub { $subscription->stop });
 
-    my $hook = $conn->on_end(sub { $subscription->stop });
-    # Retire this subscription while the scope can still be active.
-    $hook->remove;
+The callback receives C<($reason, $detail)>. On an abnormal end these
+are C<disconnect_reason> and C<disconnect_detail>. On a clean end both
+are C<undef>. The full terminal record, including a WebSocket's
+C<close_code> and C<close_reason>, is available on the connection
+object, which is immutable once the scope ends. Registration, ordering,
+exception isolation and reference release follow the same rules as
+C<on_disconnect> and C<on_complete>.
+
+Keep the return value only if you might need to
+L<remove the callback early|/Removing an on_end callback>.
 
 B<C<end_future()>> - Returns a Future that resolves when the scope ends, for
 B<either> outcome, with the reason token on an abnormal end and C<undef> on a
@@ -618,6 +610,32 @@ An exception raised by a registered C<on_disconnect>, C<on_complete>, or
 C<pagi.transport> callback MUST NOT prevent the remaining callbacks from
 running and MUST NOT disturb the server's own processing; servers SHOULD
 log such exceptions.
+
+=head4 Removing an on_end callback
+
+A user can leave a chat room while the WebSocket stays open. If you
+leave a callback registered for every room the user visits, each one
+keeps its old subscription alive until the socket closes.
+
+    my $registration = $conn->on_end(sub { $subscription->stop });
+
+    # Later, when the user leaves this room
+    $registration->remove;
+    await $subscription->unsubscribe;
+
+C<remove> only withdraws this one callback. The application still owns
+the subscription and handles its cleanup.
+
+C<on_end> MUST return a registration object whose only required method
+is the synchronous C<remove()>. Ignoring or dropping the object leaves
+the callback registered.
+
+C<remove> MUST release the callback and prevent its invocation if it has
+not started, even during deferred delivery or when an earlier callback
+removes a later one. Repeated removal and removal after invocation are
+no-ops. When the scope has already ended, C<on_end> MUST invoke the callback
+immediately and return an inert registration. Storage for registrations
+MUST stay proportional to the number still active.
 
 =head3 What "connection" means here
 
@@ -1122,7 +1140,7 @@ handler immediately. C<unsubscribe> performs asynchronous cleanup.
 
     async sub stream_events ($scope, $send, $feed) {
         my $conn = $scope->{'pagi.connection'};
-        my $hook = $conn->on_end(sub { $feed->stop });
+        my $registration = $conn->on_end(sub { $feed->stop });
         my $ok = eval {
             await $send->({ type => 'sse.start', status => 200 }) if $conn->is_connected;
             while ($conn->is_connected) {
@@ -1134,7 +1152,7 @@ handler immediately. C<unsubscribe> performs asynchronous cleanup.
             1;
         };
         my $error = $@;
-        $hook->remove;
+        $registration->remove;
         my $released = eval { await $feed->unsubscribe; 1 };
         my $cleanup_error = $@;
         if (!$ok) {

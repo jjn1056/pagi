@@ -45,11 +45,11 @@ async sub watch {
         my $pending = delete $job->{waiting}{$id} or return;
         $pending->done(0);
     };
-    my $hook = $conn->on_end($leave);
+    my $registration = $conn->on_end($leave);
     my $timer = $short ? Future::IO->sleep(2)->on_ready($leave) : undef;
     my $finished = await $view;
     --$job->{state}{waiting};
-    $hook->remove;
+    $registration->remove;
     $timer->cancel if $timer && !$timer->is_ready;
     die scalar $timer->failure if $timer && $timer->is_failed;
     return $finished;

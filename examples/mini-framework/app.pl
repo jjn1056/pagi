@@ -115,10 +115,10 @@ $app->get('/slow/:secs' => async sub {
     # Raw Future bookkeeping belongs to the route that owns this timer.
     my $conn = $req->{scope}{'pagi.connection'};
     my $timer = Future::IO->sleep($req->{params}{secs});
-    my $hook = $conn->on_end(sub { $timer->cancel unless $timer->is_ready });
+    my $registration = $conn->on_end(sub { $timer->cancel unless $timer->is_ready });
     my $ok = eval { await $timer; 1 };
     my $error = $@;
-    $hook->remove;
+    $registration->remove;
     return if $timer->is_cancelled && !$conn->is_connected;
     die $error unless $ok;
     "Waited $req->{params}{secs}s without blocking another request.\n";
