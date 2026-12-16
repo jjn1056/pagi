@@ -241,9 +241,19 @@ complete rules.
 
 =head2 Detecting client disconnect
 
-A WebSocket receive loop already sees C<websocket.disconnect>. See
-F<examples/04-websocket-echo>. For a short wait, check C<is_connected>
-when it finishes, as in L</Broadcasting events>.
+Check the connection where you decide whether to start more work.
+For example, if you have accepted an order, let the transaction finish.
+Check C<is_connected> before building an expensive reply. There is no
+reason to check between the writes that make up the order.
+
+    What is the handler doing?         How does it notice the client left?
+    Waiting for a WebSocket message    $receive delivers websocket.disconnect
+    Finishing a short wait             Check $conn->is_connected
+    Waiting on a private subscription  Use $conn->on_end to wake the reader
+    Waiting for input and a timer      Add $conn->end_future to the selector
+
+See F<examples/04-websocket-echo> for a receive loop and
+L</Broadcasting events> for a short wait.
 
 What if nobody ever publishes another message? Use C<on_end> to wake
 your private subscription without consuming an input event. Here
@@ -334,11 +344,12 @@ keeps running both timers.
     }
 
 When both input and ticks still matter, use one L<Future::Selector>
-for the loop. Keep each wait until you consume its result, including
-when both are ready together. F<examples/18-bidirectional-websocket>
-handles C<bye> before a tick. F<examples/20-streaming-echo> counts every
-number and stops ticking at EOF. Both await sends directly. Await required
-cleanup directly too, so a disconnect cannot cut it short.
+for the loop. Handle one event per turn. If both are ready, handle the
+input first and keep the tick for the next turn. That gives C<bye> in
+F<examples/18-bidirectional-websocket> and EOF in F<examples/20-streaming-echo>
+a chance to stop the loop before it sends another tick. Both examples
+await sends directly. Await required cleanup directly too, so a disconnect
+cannot cut it short.
 
 If other layers need to see ticks, F<examples/17-event-middleware> puts
 the selector in middleware and delivers typed events through C<$receive>.

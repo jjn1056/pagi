@@ -19,12 +19,17 @@ alarm 25;
     sub disconnect_reason { $_[0]{gone} }
     sub leave {
         my ($self) = @_;
+        return if $self->{gone};
         $self->{gone} = 'client_closed';
         $_->() for values %{$self->{hooks}};
-        $self->{end}->done($self->{gone}) if $self->{end};
+        $self->{end}->done($self->{gone}) if $self->{end} && !$self->{end}->is_ready;
     }
     sub abort { $_[0]->leave }
-    sub end_future { $_[0]{end} ||= Future->new }
+    sub end_future {
+        my ($self) = @_;
+        return Future->done($self->{gone}) if $self->{gone};
+        return $self->{end} ||= Future->new;
+    }
     sub on_end {
         my ($self, $cb) = @_;
         my $id = ++$self->{serial};
@@ -89,12 +94,13 @@ for my $fail (0, 1) {
         ok !$call->is_ready && !$audit->is_ready, 'the progress tick leaves delivery alone';
         is scalar @upload, 1, '4 still queued';
         my $error = bless {}, 'Local::AuditFailure';
-        unless ($audit->is_ready) { $fail ? $audit->fail($error) : $audit->done }
         if ($fail) {
+            is warnings { $audit->fail($error) }, [], 'report the receive failure only once';
             ok $call->is_failed;
             is scalar $call->failure, exact_ref($error) if $call->is_failed;
             is scalar @sent, 2, 'no fabricated ending';
         } else {
+            $audit->done;
             ok $call->is_done;
             is [map { $_->{body} } @sent[1..$#sent]],
                 ["tick 1: 0 numbers so far\n", "got 3, total 3\n", "got 4, total 7\n", "done: 2 numbers, total 7\n"];
@@ -164,6 +170,67 @@ subtest '18 simultaneous results preserve input and tick, with terminal input fi
         ['websocket.accept', 'you said: ONE', 'server tick #1', 'you said: TWO', 'server tick #2', 'websocket.close'];
 };
 
+for my $id (18, 20) {
+    subtest "$id a send error and a late receive error both reach the application" => sub {
+        my ($input, $send) = (Future->new, Future->new);
+        my $call = serve($id, sub { $input }, sub { @sent == 1 ? Future->done : $send });
+        $timers[0]->done;
+        $send->fail("output failed\n");
+        ok !$call->is_ready && !$input->is_ready, 'still waiting for receive middleware';
+        is warnings { $input->fail("audit failed\n") }, ["audit failed\n"];
+        is scalar $call->failure, "output failed\n", 'preserve the original error';
+    };
+
+    subtest "$id disconnect during the opening send starts no work" => sub {
+        my $opening = Future->new;
+        my $call = serve($id, sub { die 'unexpected read' }, sub { $opening });
+        $conn->leave;
+        $opening->done;
+        ok $call->is_done;
+        is scalar @timers, 0;
+    };
+
+    subtest "$id disconnect during an echo suppresses a simultaneous tick" => sub {
+        local *Future::IO::sleep = sub { Future->done };
+        my $echo = Future->new;
+        my $call = serve($id, sub {
+            return Future->done($id == 18 ? message('a') : request("1\n2", 0));
+        }, sub { @sent == 1 ? Future->done : $echo });
+        is scalar @sent, 2;
+        is $sent[1]{text} // $sent[1]{body}, $id == 18 ? 'you said: A' : "got 1, total 1\n";
+        $conn->leave;
+        ok !$call->is_ready, 'the first send still belongs to the handler';
+        $echo->done;
+        ok $call->is_done;
+        is scalar @sent, 2, 'no tick, second echo or summary';
+    };
+
+    subtest "$id a tick sees the disconnect before its notification arrives" => sub {
+        my $input = Future->new;
+        my $call = serve($id, sub { $input });
+        $conn->{gone} = 'client_closed';  # the server queues end notifications
+        $timers[0]->done;
+        is scalar @sent, 1, 'no tick sent';
+        $input->done({type => $id == 18 ? 'websocket.disconnect' : 'http.disconnect'});
+        ok $call->is_done;
+    };
+
+    subtest "$id the next receive can end the scope before a queued tick" => sub {
+        local *Future::IO::sleep = sub { Future->done };
+        my $first = 1;
+        my $call = serve($id, sub {
+            if ($first) {
+                $first = 0;
+                return Future->done($id == 18 ? message('a') : request(1, 1));
+            }
+            $conn->leave;
+            return Future->done({type => $id == 18 ? 'websocket.disconnect' : 'http.disconnect'});
+        });
+        ok $call->is_done;
+        is scalar @sent, 2, 'only the opening send and the echo';
+    };
+}
+
 subtest 'one receive and a bounded number of callbacks across 1000 ticks' => sub {
     local %Local::Input::registrations;
     my ($reads, $input) = (0, Local::Input->new);
@@ -192,7 +259,10 @@ for my $exit (qw(send timer cancel)) {
         if ($exit eq 'cancel') { $call->cancel }
         elsif ($exit eq 'timer') { $timers[0]->fail("timer failed\n") }
         else { $timers[0]->done }
-        if ($exit eq 'cancel') { ok $input->is_cancelled }
+        if ($exit eq 'cancel') {
+            ok $input->is_cancelled;
+            ok $conn->{end}->is_cancelled, 'the cancelled loop releases its end observer';
+        }
         else {
             ok !$input->is_ready && !$call->is_ready, 'owned until receive returns';
             ok !$conn->is_connected, 'abort wakes the server read';

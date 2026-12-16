@@ -373,6 +373,8 @@ Each scope has exactly one outcome. Use C<on_disconnect> for an abnormal
 end, C<on_complete> for a clean end, or C<on_end> for either. You can
 ignore the return value of all three unless you need to
 L<remove a callback early|/Removing a callback>.
+For help choosing between a state check, a callback and a Future, see
+L<PAGI::Cookbook/Detecting client disconnect>.
 
 Servers MUST provide:
 

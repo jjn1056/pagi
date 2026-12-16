@@ -7,12 +7,14 @@ leaves the timer running. Ticks leave the receive running, even if middleware
 has taken a message off the wire and is still processing it. Each result
 is consumed once before that source is registered again.
 
-When both are ready the loop handles input first. A local `bye` or a peer
-Close stops further ticks. One loop awaits every
-send. The extra bookkeeping at exit cancels the private timer and awaits
-any receive still in middleware. On output failure the handler can abort
-the scope to wake a parked server read. It reports both failures if
-the read also fails.
+Each turn handles one event. If input and a tick are both ready, input
+goes first. The tick waits for the next turn, so `bye` or a peer Close
+can stop it. The loop checks the connection before starting new waits
+and when the selector wakes.
+
+On exit the loop releases its timer and end observer. The handler awaits
+any receive still in middleware. If output fails, it aborts the scope to
+wake a parked server read and reports any second failure separately.
 
 Requires Perl 5.26 or newer and `Future::Selector`. See the local [cpanfile](cpanfile).
 

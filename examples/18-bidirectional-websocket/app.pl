@@ -13,28 +13,29 @@ async sub app {
     return unless $event->{type} eq 'websocket.connect';    # or the client left during the handshake
     await $send->({ type => 'websocket.accept' });
 
-    return unless $conn->is_connected;
-
-    # Select on a signal so we still own the receive if a send fails.
+    my $end = $conn->end_future;
     my ($input, $tick);
-    my $read = sub {
-        $input = $receive->();
-        my $ready = $input->new;
-        $input->on_ready(sub { $ready->done });
-        return $ready;
-    };
     my $loop = (async sub {
         my $selector = Future::Selector->new;
+        $selector->add(data => 'end', f => $end);
+        my %ready;
         my $n = 0;
-        $selector->add(data => 'end', f => $conn->end_future);
-        $selector->add(data => 'input', f => $read->());
-        $selector->add(data => 'tick', f => $tick = Future::IO->sleep(1));
 
         while ($conn->is_connected) {
-            my %ready = await $selector->select;
+            unless ($input) {
+                $input = $receive->();
+                # Let the loop or cleanup collect the receive's result exactly once.
+                my $signal = $input->new;
+                $input->on_ready(sub { $signal->done });
+                $selector->add(data => 'input', f => $signal);
+            }
+            $selector->add(data => 'tick', f => $tick = Future::IO->sleep(1)) unless $tick;
+
+            # Handle one event per turn, input first when both are ready.
+            %ready = await $selector->select unless %ready;
             last unless $conn->is_connected;
 
-            if ($ready{input}) {
+            if (delete $ready{input}) {
                 my $received = $input;
                 undef $input;
                 my $frame = $received->get;
@@ -43,42 +44,35 @@ async sub app {
                     return 1 if $frame->{text} eq 'bye';
                     await $send->({ type => 'websocket.send', text => "you said: \U$frame->{text}" });
                 }
-                last unless $conn->is_connected;
-                $selector->add(data => 'input', f => $read->());
             }
-
-            if ($ready{tick} && $conn->is_connected) {
+            elsif (delete $ready{tick}) {
+                undef $tick;
                 ++$n;
                 await $send->({ type => 'websocket.send', text => "server tick #$n" });
-                last unless $conn->is_connected;
-                $selector->add(data => 'tick', f => $tick = Future::IO->sleep(1));
             }
         }
         return 0;
     })->();
 
-    # The timer is private. A receive wrapper may still owe work.
-    $loop->on_cancel(sub {
-        $tick->cancel if $tick && !$tick->is_ready;
-        $input->cancel if $input && !$input->is_ready;
+    # Only cancelling the handler cancels a receive still in middleware.
+    $loop->on_cancel(sub { $input->cancel if $input });
+    $loop->on_ready(sub {
+        $end->cancel;
+        $tick->cancel if $tick;
     });
+
     my $close;
-    my $ok = eval { $close = await $loop; 1 };
-    my $error = $@;
-    $tick->cancel if $tick && !$tick->is_ready;
-    if ($input) {
-        # An output error may leave a server read parked. Abort wakes it.
-        $conn->abort('output failed') if !$ok && $conn->is_connected && !$input->is_ready;
-        my $read_ok = eval { await $input; 1 };
-        if (!$read_ok) {
-            my $read_error = $@;
-            die $read_error if $ok;
-            warn $read_error;
+    eval { $close = await $loop; 1 } or do {
+        my $error = $@;
+        if ($input) {
+            # Wake a parked read and report any second failure separately.
+            $conn->abort('output failed') unless $input->is_ready;
+            eval { await $input; 1 } or warn $@;
         }
-    }
-    die $error unless $ok;
-    return unless $close && $conn->is_connected;
-    await $send->({ type => 'websocket.close', code => 1000 });
+        die $error;
+    };
+    await $input if $input;
+    await $send->({ type => 'websocket.close', code => 1000 }) if $close;
 }
 
 \&app;

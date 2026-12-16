@@ -7,12 +7,14 @@ leaves the timer running. Ticks leave the receive running, even if middleware
 has taken a message off the wire and is still processing it. Each result
 is consumed once before that source is registered again.
 
-When both are ready the loop handles input first. EOF stops further
-ticks, including a tick ready in that same batch. One loop awaits every
-send. The extra bookkeeping at exit cancels the private timer and awaits
-any receive still in middleware. On output failure the handler can abort
-the scope to wake a parked server read. It reports both failures if
-the read also fails.
+Each turn handles one event. If input and a tick are both ready, input
+goes first. EOF stops the loop before it sends the queued tick. One
+upload chunk can hold several lines, so the handler checks the connection
+after each echo before sending another line or the final total.
+
+On exit the loop releases its timer and end observer. The handler awaits
+any receive still in middleware. If output fails, it aborts the scope to
+wake a parked server read and reports any second failure separately.
 
 Requires Perl 5.26 or newer and `Future::Selector`. See the local [cpanfile](cpanfile).
 
@@ -50,7 +52,6 @@ perl examples/20-streaming-echo/client.pl 5020
 # (the timings vary a little: a fourth tick can land just as the upload ends)
 
 perl examples/20-streaming-echo/client.pl 5020 leave   # hangs up after "10"
-# the server logs: running total stopped after 2 numbers: client_closed
 ```
 
 `curl` works too, but over HTTP/1.1 it prints the replies in bursts, each time

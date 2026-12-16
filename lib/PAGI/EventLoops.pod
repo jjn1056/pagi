@@ -353,12 +353,22 @@ Register each Future once. Keep it in the selector until you consume
 its result. Repeatedly attaching callbacks to a pending receive on
 each tick can leave thousands of callbacks waiting for a single message.
 
-The raw Future pattern takes extra bookkeeping. Watch one end signal,
-one receive and one timer. Watch readiness with C<on_ready> and consume the receive
-result exactly once with C<get>. A selector can return several pairs.
-On disconnect cancel the private timer and await any outstanding receive.
-An output failure can leave a server read waiting for input. Use C<abort>
-to wake it and still await the wrapper.
+Watch one C<end_future>, one receive and one timer. Check C<is_connected>
+before starting new waits and again when the selector wakes. The server
+can already know the client left while the end notification is still
+queued. A selector can return several pairs. Handle one per turn and
+keep the others until the next turn.
+
+The examples use C<on_ready> to tell the selector when input is ready.
+This leaves the receive result for exactly one reader. The loop calls
+C<get> when it handles the input. If the loop exits first, cleanup awaits
+the receive instead. An output failure can leave a server read waiting
+for input. Use C<abort> to wake it, then await the wrapper and report any
+second error separately.
+
+Release the private timer and end observer whenever the loop exits.
+Only explicit cancellation of the handler cancels the pending receive.
+A client disconnect still lets receive middleware finish.
 
 F<examples/18-bidirectional-websocket> and F<examples/20-streaming-echo>
 show the full loop and cleanup. They give input priority so a local
