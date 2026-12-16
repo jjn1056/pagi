@@ -33,9 +33,10 @@ C<304> response, as it does a C<HEAD> response's (see L</Statuses Without
 Content>). A WebSocket send made once the server has sent a Close of its own
 is a no-op, as one after the transport closed is, and like it
 resolves on a later turn of the event loop (PAGI core 0.6).
-Every C<http>, C<websocket> and C<sse> connection MUST provide
-removable C<on_end> registrations. See
-L</Connection Object Interface>. Cancelling a pending server receive
+Every C<http>, C<websocket> and C<sse> connection MUST provide removable
+C<on_disconnect>, C<on_complete> and C<on_end> registrations. Servers
+that support L</Backpressure callbacks> MUST also make those registrations
+removable. See L</Removing a callback>. Cancelling a pending server receive
 preserves the next event. An application reading through middleware
 should keep its receive pending while it handles other events.
 
@@ -368,7 +369,10 @@ The request B<completing successfully> -- the response was fully delivered.
 
 =back
 
-Exactly one of C<on_disconnect> and C<on_complete> fires for a given scope.
+Each scope has exactly one outcome. Use C<on_disconnect> for an abnormal
+end, C<on_complete> for a clean end, or C<on_end> for either. You can
+ignore the return value of all three unless you need to
+L<remove a callback early|/Removing a callback>.
 
 Servers MUST provide:
 
@@ -543,9 +547,6 @@ object, which is immutable once the scope ends. Registration, ordering,
 exception isolation and reference release follow the same rules as
 C<on_disconnect> and C<on_complete>.
 
-Keep the return value only if you might need to
-L<remove the callback early|/Removing an on_end callback>.
-
 B<C<end_future()>> - Returns a Future that resolves when the scope ends, for
 B<either> outcome, with the reason token on an abnormal end and C<undef> on a
 clean end. Termination is the event being observed, not a failure of the
@@ -606,12 +607,12 @@ handshake"> and L</"Refusing the stream">).
 
     $conn->abort("quota exceeded after $sent bytes");
 
-An exception raised by a registered C<on_disconnect>, C<on_complete>, or
-C<pagi.transport> callback MUST NOT prevent the remaining callbacks from
-running and MUST NOT disturb the server's own processing; servers SHOULD
-log such exceptions.
+An exception raised by a registered C<on_disconnect>, C<on_complete>,
+C<on_end> or C<pagi.transport> callback MUST NOT prevent the remaining
+callbacks from running and MUST NOT disturb the server's own processing.
+Servers SHOULD log such exceptions.
 
-=head4 Removing an on_end callback
+=head4 Removing a callback
 
 A user can leave a chat room while the WebSocket stays open. If you
 leave a callback registered for every room the user visits, each one
@@ -626,16 +627,23 @@ keeps its old subscription alive until the socket closes.
 C<remove> only withdraws this one callback. The application still owns
 the subscription and handles its cleanup.
 
-C<on_end> MUST return a registration object whose only required method
-is the synchronous C<remove()>. Ignoring or dropping the object leaves
-the callback registered.
+C<on_disconnect>, C<on_complete> and C<on_end> MUST each return a
+registration object. The same rule applies to C<on_high_water> and
+C<on_drain> when the transport provides them. The only required method
+is the synchronous C<remove()>. Ignoring or dropping the registration
+leaves the callback active. Registering the same callback twice creates
+two independent registrations.
 
-C<remove> MUST release the callback and prevent its invocation if it has
-not started, even during deferred delivery or when an earlier callback
-removes a later one. Repeated removal and removal after invocation are
-no-ops. When the scope has already ended, C<on_end> MUST invoke the callback
-immediately and return an inert registration. Storage for registrations
-MUST stay proportional to the number still active.
+C<remove> MUST release the registration's reference to the callback and
+prevent any invocation that has not yet started. This includes deferred
+delivery and removal by an earlier callback during the same delivery.
+It does not interrupt a running callback. Repeated removal is a no-op.
+Storage for registrations MUST stay proportional to the number still active.
+
+Connection callbacks run at most once. After the scope ends, registering
+a connection callback MUST invoke it immediately if the outcome matches
+and skip it otherwise. Either way the server MUST return a registration
+whose C<remove> does nothing.
 
 =head3 What "connection" means here
 
@@ -785,7 +793,15 @@ MUST implement C<is_connected()>, C<disconnect_reason()>, C<disconnect_detail()>
 
 =item 3.
 
-MUST fire C<on_disconnect> callbacks B<only> on abnormal disconnect, and C<on_complete> callbacks B<only> on successful completion -- never both for the same request; MUST fire C<on_end> (and resolve C<end_future>) exactly once, for whichever of the two outcomes occurred; MUST deliver all three callback families on the event loop, never synchronously within an application's C<$send> or C<$receive>, with every terminal fact (C<close_code>/C<close_reason> included) populated before any of them is invoked
+MUST invoke each matching callback exactly once unless its registration
+is removed before its turn. C<on_disconnect> observes abnormal disconnect,
+C<on_complete> observes successful completion, and C<on_end> observes
+either outcome. The server MUST resolve each pending C<end_future>
+once for either outcome. The server MUST deliver all three
+callback families on the event loop, never synchronously within an
+application's C<$send> or C<$receive>, with every terminal fact
+(C<close_code>/C<close_reason> included) populated before delivery.
+See L</State Transition Order> for late registration.
 
 =item 4.
 
@@ -821,7 +837,7 @@ Resolve C<disconnect_future()> with the reason
 
 =item 4.
 
-Invoke C<on_disconnect> callbacks in registration order, each with C<($reason, $detail)>
+Invoke active C<on_disconnect> callbacks in registration order, each with C<($reason, $detail)>
 
 =item 5.
 
@@ -850,8 +866,8 @@ construction.
 
 Alongside this order, C<end_future()> resolves at step 3 and C<on_end>
 callbacks are invoked at step 4, both carrying the same reason token as
-C<disconnect_future> and C<on_disconnect>. Each C<on_end> registration still active at its turn fires once, here on
-the abnormal path and per the clean-end order below on the clean path.
+C<disconnect_future> and C<on_disconnect>. For all three callback families,
+skip registrations removed before their turn, even if delivery was queued.
 
 This order applies to every scope type, and to an end initiated by
 C<abort> exactly as to one detected on the transport. Delivery of every
@@ -883,7 +899,7 @@ C<disconnect_future()> MUST NOT fire on this path.
 
 =item 4.
 
-Invoke C<on_complete> callbacks in registration order, invoke C<on_end>
+Invoke active C<on_complete> callbacks in registration order, invoke active C<on_end>
 callbacks with C<(undef, undef)>, and resolve C<end_future()> with C<undef>.
 
 =back
@@ -3201,6 +3217,23 @@ needed).
 Servers that provide C<pagi.transport> with a watermark-based backpressure model
 SHOULD implement C<on_high_water> and C<on_drain>.
 
+Each method returns a separate L<registration|/Removing a callback>.
+If the source lasts for the whole stream, you can ignore both return
+values. If a WebSocket switches feeds, remove both callbacks before
+releasing the old feed. Otherwise a later drain can resume the old feed.
+
+    my $high  = $transport->on_high_water(sub { $feed->pause });
+    my $drain = $transport->on_drain(sub { $feed->resume });
+
+    # Later, when switching feeds
+    $high->remove;
+    $drain->remove;
+
+Register the replacement feed the same way. If backpressure is already
+engaged, its C<on_high_water> callback runs immediately. Watermark
+callbacks can run on every cycle. Removing one leaves the other active
+and does not change the buffer state.
+
 =head3 Applicability
 
 =over 4
@@ -3365,7 +3398,8 @@ stall later ones; C<buffered_amount> counts waiting sends. Header byte
 safety refers to RFC 9110 S5.1 and S5.5 instead of listing bytes, so a header
 name must be a token and a value a valid field value. Header names an
 application sends SHOULD be lowercase (they were MUST), and an intermediary
-compares them case-insensitively. C<on_end> returns a removable registration.
+compares them case-insensitively. Connection callbacks and supported
+transport watermark callbacks return removable registrations.
 Cancelled observers are released promptly. SSE preserves empty data and ID fields.
 Clarified that cancelling a pending server receive consumes no event.
 Middleware may already have received an event and need not replay it.

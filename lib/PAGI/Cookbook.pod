@@ -658,10 +658,10 @@ backpressure.
 Conflation works when B<you> drive the loop and can choose to skip. But
 sometimes an external source -- a pub/sub subscription, a database change feed --
 pushes events B<at> you faster than a slow client drains, and you cannot
-self-pace by awaiting C<$send>. For that the handle offers two edge-triggered
-callbacks: C<on_high_water> fires once when the buffer crosses up to the high
-mark, and C<on_drain> fires once when it falls back below the low mark. Use them
-to pause and resume the source:
+self-pace by awaiting C<$send>. This example assumes that when the server
+supplies a transport it supports both watermark callbacks. C<on_high_water>
+pauses the source when the buffer reaches the high mark. C<on_drain>
+resumes it when the buffer falls below the low mark.
 
     use v5.24;
     use warnings;
@@ -680,11 +680,11 @@ to pause and resume the source:
         my $conn = $scope->{'pagi.connection'};
         return unless $conn->is_connected;
         my $feed = subscribe_to_feed();
-        my $registration = $conn->on_end(sub { $feed->stop });
+        my @registrations = ($conn->on_end(sub { $feed->stop }));
         my $ok = eval {
             if (my $transport = $scope->{'pagi.transport'}) {
-                $transport->on_high_water(sub { $feed->pause  if $feed });
-                $transport->on_drain(sub      { $feed->resume if $feed });
+                push @registrations, $transport->on_high_water(sub { $feed->pause });
+                push @registrations, $transport->on_drain(sub { $feed->resume });
             }
 
             while ($conn->is_connected) {
@@ -696,10 +696,8 @@ to pause and resume the source:
             1;
         };
         my $error = $@;
-        $registration->remove;
-        my $subscription = $feed;
-        undef $feed;     # the transport callbacks no longer own the subscription
-        my $released = eval { await $subscription->cancel; 1 };
+        $_->remove for @registrations;
+        my $released = eval { await $feed->cancel; 1 };
         my $cleanup_error = $@;
         warn $cleanup_error if !$released && !$ok;
         die $error unless $ok;
@@ -710,8 +708,10 @@ to pause and resume the source:
 
 Here the subscription buffers incoming updates in a bounded queue.
 C<next_event> returns a Future for the next update, or C<undef> at EOF.
-C<stop> wakes a pending reader with C<undef>. Await each send before
-taking the next update and await C<cancel> to release the subscription.
+C<stop> wakes a pending reader with C<undef>. Remove the callbacks before
+awaiting C<cancel> so a later drain cannot resume a subscription during
+cleanup.
+
 The first C<$receive> on a GET would yield C<sse.request>. It tells us
 nothing about how long the client stays.
 

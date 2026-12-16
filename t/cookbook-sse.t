@@ -158,8 +158,14 @@ subtest 'a long interval owns only its timer' => sub {
     sub resume { ++$_[0]{resumed} }
     sub cancel { ++$_[0]{cancelled}; return Future->done }
     package Local::Transport;
-    sub on_high_water { $_[0]{high} = $_[1] }
-    sub on_drain { $_[0]{low} = $_[1] }
+    sub on_high_water {
+        $_[0]{high} = $_[1];
+        return bless [$_[0], 'high'], 'Local::Hook';
+    }
+    sub on_drain {
+        $_[0]{low} = $_[1];
+        return bless [$_[0], 'low'], 'Local::Hook';
+    }
 }
 
 my ($feed, $update);
@@ -197,6 +203,7 @@ for my $exit (qw(audit idle eof)) {
             ok $call->is_done;
         }
         is $feed->{cancelled}, 1;
+        is $transport, {}, 'neither watermark can touch the retired subscription';
         is \@sent, [qw(sse.start sse.send), ($exit eq 'eof' ? 'sse.close' : ())];
     };
 }

@@ -3,8 +3,9 @@
 0.003002
 
   [Specification]
-  - WWW 0.7 requires removable on_end registrations on HTTP, SSE and
-    WebSocket connections. The application decides how to wake its own
+  - WWW 0.7 requires removable registrations for on_disconnect, on_complete
+    and on_end, and for on_high_water and on_drain where supported.
+    The application decides how to wake its own
     subscriber and awaits outstanding sends, receives and cleanup.
     Empty SSE data dispatches one message and an empty id clears the ID.
   - The Report room example shows two independent SSE viewers, a private
