@@ -232,6 +232,47 @@ The full example wraps this in an HTML page that also exercises the path and a
 form body. See the UTF-8 sections of L<PAGI::Spec::Www> and L<PAGI> for the
 complete rules.
 
+=head2 Retrying a read-only lookup
+
+Suppose you can quote a cached price when the catalog is offline. Each
+source returns a Future. In this application an unavailable source
+returns C<< Future->fail("catalog offline\n", 'offline') >>.
+
+    use v5.40;
+    use Future::AsyncAwait;
+
+    async sub fetch ($conn, $source, @fallbacks) {
+        FETCH: {
+            return unless $conn->is_connected;
+            try {
+                return await $source->();
+            } catch ($error) {
+                die $error unless @fallbacks
+                    && $error isa Future::Exception
+                    && ($error->category // '') eq 'offline';
+                $source = shift @fallbacks;
+                redo FETCH;
+            }
+        }
+    }
+
+In the handler, give C<fetch> the sources in order of preference.
+
+    my $price = await fetch($scope->{'pagi.connection'},
+        sub { $catalog->price_for($sku) },
+        sub { $cache->price_for($sku) },
+    );
+    return unless defined $price;
+
+C<redo FETCH> goes back to the connection check. If the client left
+during the lookup, the handler can skip the next one. Each source gets
+one try. An invalid SKU or a failure at the last source goes straight
+back to the caller.
+
+Keep the retry around the lookup alone. A failed C<$send> wrapper may
+already have forwarded the event, and another C<$receive> can consume
+the next event.
+
 =head2 Detecting client disconnect
 
 Check the connection where you decide whether to start more work.
