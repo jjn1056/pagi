@@ -26,13 +26,17 @@ async sub app {
         trailers => 1,
     });
 
-    for my $n (1 .. 3) {
+    my $chunks = 3;
+    for my $n (1 .. $chunks) {
         last unless $conn->is_connected;
-        if ($n > 1) {
-            await Future::IO->sleep(1);
-            last unless $conn->is_connected;
-        }
-        await $send->({ type => 'http.response.body', body => "Chunk $n\n", more => 1 });
+
+        await $send->({
+            type => 'http.response.body',
+            body => "Chunk $n\n",
+            more => 1,
+        });
+
+        await Future::IO->sleep(1) if $n < $chunks && $conn->is_connected;
     }
 
     # The end of the response, and its trailer, say the body is complete, so

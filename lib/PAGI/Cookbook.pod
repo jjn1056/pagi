@@ -162,13 +162,17 @@ the connection again before each part of the ending.
             trailers => 1,
         });
 
-        for my $n (1 .. 3) {
-            return unless $conn->is_connected;
-            if ($n > 1) {
-                await Future::IO->sleep(1);
-                return unless $conn->is_connected;
-            }
-            await $send->({ type => 'http.response.body', body => "Chunk $n\n", more => 1 });
+        my $chunks = 3;
+        for my $n (1 .. $chunks) {
+            last unless $conn->is_connected;
+
+            await $send->({
+                type => 'http.response.body',
+                body => "Chunk $n\n",
+                more => 1,
+            });
+
+            await Future::IO->sleep(1) if $n < $chunks && $conn->is_connected;
         }
         return unless $conn->is_connected;
         await $send->({ type => 'http.response.body', body => '', more => 0 });
