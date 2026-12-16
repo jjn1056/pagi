@@ -1,11 +1,8 @@
-use strict;
-use warnings;
+use v5.40;
 use Future::AsyncAwait;
 use JSON::MaybeXS ();
 
-async sub app {
-    my ($scope, $receive, $send) = @_;
-
+async sub app ($scope, $receive, $send) {
     if ($scope->{type} eq 'lifespan') {
         while (1) {
             my $event = await $receive->();

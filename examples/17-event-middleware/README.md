@@ -27,7 +27,7 @@ per call and saves the other for the next call. It replaces only consumed
 waits, propagates failures and releases outstanding waits when the inner
 application finishes.
 
-Requires Perl 5.26 or newer and `Future::Selector`. See the local [cpanfile](cpanfile).
+Requires Perl 5.40 or newer and `Future::Selector`. See the local [cpanfile](cpanfile).
 
 ## Routes
 

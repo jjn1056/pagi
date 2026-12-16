@@ -6,7 +6,8 @@ use Future;
 use Future::AsyncAwait;
 use Future::IO;
 
-plan skip_all => 'selector examples require Perl 5.26' if $] < 5.026;
+plan skip_all => 'examples use Perl 5.40' if $] < 5.040;
+
 plan skip_all => 'selector examples require Future::Selector'
     unless eval { require Future::Selector; 1 };
 

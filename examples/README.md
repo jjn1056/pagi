@@ -25,8 +25,10 @@ cpanm --installdeps ./examples/05-sse-broadcaster
 pagi-server --app examples/05-sse-broadcaster/app.pl --port 5000
 ```
 
-Most examples run on Perl 5.24 or later. Examples 14, 17, 18 and 20
-require Perl 5.26 or later and `Future::Selector`.
+The examples and `PAGI::Cookbook` use Perl 5.40 for signatures and
+`try`/`catch`. PAGI itself still runs on Perl 5.24. For examples that
+run on older Perls, see [PAGI::Tutorial](../lib/PAGI/Tutorial.pod).
+Examples 14, 17, 18 and 20 also use `Future::Selector`.
 
 ### Reading the disconnect examples
 

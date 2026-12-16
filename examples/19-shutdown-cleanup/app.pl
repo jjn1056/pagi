@@ -1,5 +1,4 @@
-use strict;
-use warnings;
+use v5.40;
 use Future::AsyncAwait;
 use Future::IO;
 
@@ -23,15 +22,13 @@ use Future::IO;
 my $saved = 0;
 
 # Stands in for an asynchronous store.
-async sub save_session {
-    my ($id, $messages) = @_;
+async sub save_session ($id, $messages) {
     await Future::IO->sleep(0.2);
     $saved++;
     print STDERR "session $id: saved ", scalar(@$messages), " message(s)\n";
 }
 
-async sub handle_lifespan {
-    my ($scope, $receive, $send) = @_;
+async sub handle_lifespan ($scope, $receive, $send) {
     while (1) {
         my $event = await $receive->();
         if ($event->{type} eq 'lifespan.startup') {
@@ -48,8 +45,7 @@ async sub handle_lifespan {
 
 my $next_id = 0;
 
-async sub handle_websocket {
-    my ($scope, $receive, $send) = @_;
+async sub handle_websocket ($scope, $receive, $send) {
     my $event = await $receive->();
     return unless $event->{type} eq 'websocket.connect';
     await $send->({ type => 'websocket.accept' });
@@ -72,8 +68,7 @@ async sub handle_websocket {
     await save_session($id, \@messages);
 }
 
-my $app = async sub {
-    my ($scope, $receive, $send) = @_;
+my $app = async sub ($scope, $receive, $send) {
     return await handle_lifespan($scope, $receive, $send)  if $scope->{type} eq 'lifespan';
     return await handle_websocket($scope, $receive, $send) if $scope->{type} eq 'websocket';
     die "Unsupported scope type: $scope->{type}";

@@ -5,6 +5,8 @@ use Future;
 use Future::IO;
 use JSON::PP qw(decode_json);
 
+plan skip_all => 'examples use Perl 5.40' if $] < 5.040;
+
 plan skip_all => 'example needs the IO::Async backend for waitpid'
     unless eval { require Future::IO::Impl::IOAsync; 1 };
 

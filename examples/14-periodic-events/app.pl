@@ -1,4 +1,4 @@
-use v5.26;
+use v5.40;
 use Future;
 use Future::AsyncAwait;
 use Future::IO;
@@ -8,15 +8,14 @@ use JSON::PP ();
 # The lifespan handler owns both timers. Each request gets a shallow copy
 # of the state and a reference to the same hub. A viewer owns just its wait.
 package TickHub {
-    sub new { bless { count => 0, beats => 0, waiters => {} }, shift }
+    sub new ($class) { bless { count => 0, beats => 0, waiters => {} }, $class }
 
-    sub count { $_[0]{count} }
-    sub beats { $_[0]{beats} }
+    sub count ($self) { $self->{count} }
+    sub beats ($self) { $self->{beats} }
 
     # Subscribe to the next tick: returns a Future that resolves with the new
     # tick count. Non-blocking -- the caller awaits it while others are served.
-    sub next_tick {
-        my ($self, $conn) = @_;
+    sub next_tick ($self, $conn) {
         my $id = ++$self->{serial};
         my $tick = $self->{waiters}{$id} = Future->new;
         # Raw Future bookkeeping. Retire this listener without stopping the worker.
@@ -28,11 +27,10 @@ package TickHub {
         return $tick;
     }
 
-    sub publish {
-        my ($self) = @_;
+    sub publish ($self) {
         my $count = ++$self->{count};
         # A reader may resubscribe synchronously. Wake only the old readers.
-        for my $id (keys %{ $self->{waiters} }) {
+        for my $id (keys $self->{waiters}->%*) {
             my $tick = delete $self->{waiters}{$id} or next;
             $tick->done($count) unless $tick->is_ready;
         }
@@ -40,12 +38,10 @@ package TickHub {
     }
 
     # A second, slower source -- it has no subscribers, it just advances a counter.
-    sub beat { $_[0]{beats}++; return; }
+    sub beat ($self) { $self->{beats}++; return; }
 }
 
-async sub handle_lifespan {
-    my ($scope, $receive, $send) = @_;
-
+async sub handle_lifespan ($scope, $receive, $send) {
     my $hub = $scope->{state}{ticks} = TickHub->new;
 
     # Wait for startup, then announce we are ready.
@@ -92,9 +88,7 @@ async sub handle_lifespan {
     await $send->({ type => 'lifespan.shutdown.complete' });
 }
 
-async sub handle_http {
-    my ($scope, $send) = @_;
-
+async sub handle_http ($scope, $send) {
     my $conn = $scope->{'pagi.connection'};
     return unless $conn->is_connected;
     my $hub = $scope->{state}{ticks};
@@ -144,9 +138,7 @@ async sub handle_http {
     });
 }
 
-my $app = async sub {
-    my ($scope, $receive, $send) = @_;
-
+my $app = async sub ($scope, $receive, $send) {
     return await handle_lifespan($scope, $receive, $send) if $scope->{type} eq 'lifespan';
     return await handle_http($scope, $send) if $scope->{type} eq 'http';
 

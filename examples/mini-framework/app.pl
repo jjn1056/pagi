@@ -1,5 +1,4 @@
-use strict;
-use warnings;
+use v5.40;
 use Future::AsyncAwait;
 use Future::IO;
 
@@ -10,7 +9,7 @@ use Future::IO;
 # path parameters, async dispatch, and response building. It is a thin layer
 # over the only three things a PAGI application is ever handed -- the
 # connection `$scope`, and the `$receive` / `$send` coderefs. No magic, no XS,
-# nothing tied to a particular event loop, and no syntax newer than Perl 5.18.
+# nothing tied to a particular event loop.
 #
 # Run it (from the PAGI root, with pagi-server from the PAGI-Server dist):
 #
@@ -22,11 +21,9 @@ use Future::IO;
 # ===========================================================================
 
 package Nano {
-    use Scalar::Util qw(blessed);
     use Encode qw(encode);
 
-    sub new {
-        my ($class) = @_;
+    sub new ($class) {
         return bless { routes => [] }, $class;
     }
 
@@ -34,11 +31,10 @@ package Nano {
     # route, compiling "/users/:id" into a regex that captures the :params.
     for my $http_method (qw(GET POST PUT PATCH DELETE)) {
         no strict 'refs';
-        *{ lc $http_method } = sub {
-            my ($self, $path, $handler) = @_;
+        *{ lc $http_method } = sub ($self, $path, $handler) {
             my @params;
             (my $pattern = $path) =~ s{:(\w+)}{ push @params, $1; '([^/]+)' }ge;
-            push @{ $self->{routes} }, {
+            push $self->{routes}->@*, {
                 method  => $http_method,
                 regex   => qr{\A$pattern\z},
                 params  => \@params,
@@ -49,19 +45,17 @@ package Nano {
     }
 
     # Compile the route table into a single PAGI application coderef.
-    sub to_app {
-        my ($self) = @_;
-        return async sub {
-            my ($scope, $receive, $send) = @_;
+    sub to_app ($self) {
+        return async sub ($scope, $receive, $send) {
             die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'http';
 
             my $conn = $scope->{'pagi.connection'};
-            for my $route (@{ $self->{routes} }) {
+            for my $route ($self->{routes}->@*) {
                 next unless $route->{method} eq $scope->{method};
                 next unless my @values = $scope->{path} =~ $route->{regex};
 
                 my %params;
-                @params{ @{ $route->{params} } } = @values;
+                @params{ $route->{params}->@* } = @values;
 
                 # Handlers may be plain subs (return a string) or async subs
                 # (return a Future) -- either way we wait for the result.
@@ -75,8 +69,7 @@ package Nano {
         };
     }
 
-    async sub _reply {
-        my ($conn, $send, $status, $body) = @_;
+    async sub _reply ($conn, $send, $status, $body) {
         return unless $conn->is_connected;
         $body = encode('UTF-8', $body);
         await $send->({
@@ -103,25 +96,25 @@ $app->get('/' => sub {
     "Hello from a web framework built on PAGI!\n";
 });
 
-$app->get('/hello/:name' => sub {
-    my ($req) = @_;
+$app->get('/hello/:name' => sub ($req) {
     "Hello, $req->{params}{name}!\n";
 });
 
 # An async handler: it can `await` slow work (a database call, an outbound HTTP
 # request, a timer) and the server keeps serving everyone else in the meantime.
-$app->get('/slow/:secs' => async sub {
-    my ($req) = @_;
+$app->get('/slow/:secs' => async sub ($req) {
     # Raw Future bookkeeping belongs to the route that owns this timer.
     my $conn = $req->{scope}{'pagi.connection'};
     my $seconds = $req->{params}{secs};
     my $timer = Future::IO->sleep($seconds);
     my $registration = $conn->on_end(sub { $timer->cancel unless $timer->is_ready });
-    my $ok = eval { await $timer; 1 };
-    my $error = $@;
-    $registration->remove;
-    return if $timer->is_cancelled && !$conn->is_connected;
-    die $error unless $ok;
+    $timer->on_ready(sub { $registration->remove });
+    try {
+        await $timer;
+    } catch ($error) {
+        return if $timer->is_cancelled && !$conn->is_connected;
+        die $error;
+    }
     "Waited ${seconds}s without blocking another request.\n";
 });
 

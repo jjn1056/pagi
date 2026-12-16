@@ -19,6 +19,9 @@ jobs:
           # PAGI's minimum Perl, on Linux where it is reliably available
           - os: ubuntu-latest
             perl: '5.24'
+          # Earliest Perl for the runnable examples and cookbook.
+          - os: ubuntu-latest
+            perl: '5.40'
 
     steps:
       - uses: actions/checkout@v4
@@ -30,6 +33,10 @@ jobs:
 
       - name: Install dependencies
         run: cpanm --notest --installdeps .
+
+      - name: Install optional example test dependencies
+        if: matrix.perl == '5.40' || matrix.perl == '5.42'
+        run: cpanm --notest Future::Selector JSON::MaybeXS
 
       - name: Run tests
         run: prove -lvr t/

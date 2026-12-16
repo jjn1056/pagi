@@ -1,5 +1,4 @@
-use strict;
-use warnings;
+use v5.40;
 use IO::Select;
 use IO::Socket::INET;
 use Time::HiRes qw(time);

@@ -1,5 +1,4 @@
-use strict;
-use warnings;
+use v5.40;
 use Future::AsyncAwait;
 use Future::IO;
 
@@ -12,13 +11,11 @@ use Future::IO;
 #   /?size=65536&every=0   big events, as fast as they go (a client that stops reading)
 #   /?deadline=2           our own limit: give up after 2 seconds
 
-sub query {
-    my ($scope) = @_;
+sub query ($scope) {
     return map { split /=/, $_, 2 } split /&/, ($scope->{query_string} // '');
 }
 
-async sub app {
-    my ($scope, $receive, $send) = @_;
+async sub app ($scope, $receive, $send) {
     die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'sse';
     my $conn = $scope->{'pagi.connection'};
     my %q = query($scope);
@@ -35,9 +32,7 @@ async sub app {
     await $feed;
 }
 
-async sub send_ticks {
-    my ($conn, $send, $q) = @_;
-
+async sub send_ticks ($conn, $send, $q) {
     # Only the private timer can be abandoned. Always await an in-flight send.
     my $wait;
     $conn->on_end(sub { $wait->cancel if $wait && !$wait->is_ready });
@@ -47,14 +42,11 @@ async sub send_ticks {
     while ($conn->is_connected && (!$q->{n} || $ticks < $q->{n})) {
         $wait = Future::IO->sleep($q->{every} // 0.5);
         my $next = $ticks + 1;
-        my $ok = eval {
+        try {
             await $wait;
             die "feed source failed at tick $next\n" if $q->{fail} && $next == $q->{fail};
-            1;
-        };
-        my $error = $@;
-        last if $wait->is_cancelled && !$conn->is_connected;
-        unless ($ok) {
+        } catch ($error) {
+            last if $wait->is_cancelled && !$conn->is_connected;
             warn "feed failed after $ticks ticks: $error";
             $source_failed = 1;
             await $send->({ type => 'sse.send', event => 'error', data => 'feed unavailable' })

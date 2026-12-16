@@ -1,5 +1,4 @@
-use v5.24;
-use warnings;
+use v5.40;
 use File::Basename qw(dirname);
 use File::Spec;
 use Future;
@@ -18,8 +17,7 @@ my $page = do {
 my ($current, $serial);
 
 # The worker owns the batch. It keeps the result for late arrivals.
-sub start_batch {
-    my ($mode) = @_;
+sub start_batch ($mode) {
     my $job = Batch::start(++$serial, $mode);
     my $waiting = $job->{waiting} = {};
     $job->{work}->on_ready(sub {
@@ -34,8 +32,7 @@ sub start_batch {
 
 # One disposable Future per viewer. A true result means the job settled,
 # including a failure or a successful report with no matching sales.
-async sub watch {
-    my ($job, $conn, $short) = @_;
+async sub watch ($job, $conn, $short) {
     return 1 if $job->{work}->is_ready;
 
     my $id = ++$job->{serial};
@@ -55,8 +52,7 @@ async sub watch {
     return $finished;
 }
 
-async sub stream {
-    my ($scope, $send) = @_;
+async sub stream ($scope, $send) {
     my $conn = $scope->{'pagi.connection'};
     my ($id, $short) = $scope->{path} =~ m{\A/watch/([0-9]+)(/short)?\z};
     my $job = $current;
@@ -82,8 +78,7 @@ async sub stream {
     await $send->({ type => 'sse.close' }) if $conn->is_connected;
 }
 
-async sub lifespan {
-    my ($receive, $send) = @_;
+async sub lifespan ($receive, $send) {
     while (1) {
         my $event = await $receive->();
         if ($event->{type} eq 'lifespan.startup') {
@@ -96,8 +91,7 @@ async sub lifespan {
     }
 }
 
-async sub {
-    my ($scope, $receive, $send) = @_;
+async sub ($scope, $receive, $send) {
     return await lifespan($receive, $send) if $scope->{type} eq 'lifespan';
     my $conn = $scope->{'pagi.connection'};
     return unless $conn->is_connected;

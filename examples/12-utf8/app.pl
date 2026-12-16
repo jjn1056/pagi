@@ -1,5 +1,4 @@
-use strict;
-use warnings;
+use v5.40;
 use utf8;
 use Future::AsyncAwait;
 use Encode qw(decode_utf8 encode_utf8);
@@ -27,9 +26,7 @@ use Encode qw(decode_utf8 encode_utf8);
 #
 # =============================================================================
 
-my $app = async sub {
-    my ($scope, $receive, $send) = @_;
-
+my $app = async sub ($scope, $receive, $send) {
     die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'http';
 
     my ($echo, $source);
@@ -125,8 +122,7 @@ HTML
     });
 };
 
-sub _form_text {
-    my ($fields) = @_;
+sub _form_text ($fields) {
     return unless $fields =~ /(?:^|&)text=([^&]*)/;
     my $str = $1;
     $str =~ tr/+/ /;
@@ -134,9 +130,7 @@ sub _form_text {
     return decode_utf8($str);
 }
 
-sub _uri_encode {
-    my ($str) = @_;
-
+sub _uri_encode ($str) {
     my $bytes = encode_utf8($str);
     $bytes =~ s/([^A-Za-z0-9\-._~])/sprintf("%%%02X", ord($1))/eg;
     return $bytes;

@@ -6,6 +6,7 @@ use Test2::V0;
 # Load the recipes as published, including their imports and final coderef.
 
 BEGIN {
+    plan skip_all => 'cookbook recipes use Perl 5.40' if $] < 5.040;
     eval { require Future::IO; require IO::Async::Loop; 1 }
         or plan skip_all => 'Future::IO and IO::Async required';
 }
@@ -207,6 +208,18 @@ for my $exit (qw(audit idle eof)) {
         is \@sent, [qw(sse.start sse.send), ($exit eq 'eof' ? 'sse.close' : ())];
     };
 }
+
+subtest 'an update failure reaches the WebSocket caller intact' => sub {
+    my $app = recipe('Keeping a slow client current instead of stale');
+    my $conn = bless {}, 'Local::Subscriber';
+    $update = Future->new;
+    my $call = $app->({type => 'websocket', 'pagi.connection' => $conn},
+        sub { Future->done({type => 'websocket.connect'}) }, sub { Future->done });
+    my $error = bless {}, 'Local::UpdateError';
+    $update->fail($error);
+    ok $call->is_failed;
+    is scalar $call->failure, exact_ref($error) if $call->is_failed;
+};
 
 subtest 'flow control stops an idle WebSocket update on disconnect' => sub {
     my $app = recipe('Keeping a slow client current instead of stale');

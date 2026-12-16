@@ -1,7 +1,6 @@
 # This program runs in a child. Even the deliberate pause between
 # inserts leaves the web server free to accept and release viewers.
-use v5.24;
-use warnings;
+use v5.40;
 use DBI;
 use JSON::PP qw(encode_json);
 
@@ -12,16 +11,13 @@ my $db = DBI->connect('dbi:SQLite:dbname=:memory:', '', '',
 $db->do('CREATE TABLE sales (ticket INTEGER PRIMARY KEY, cents INTEGER)');
 
 $db->begin_work;
-my $ok = eval {
+try {
     $db->do('INSERT INTO sales VALUES (101, 1200)');
     sleep 6;
     my $ticket = $mode eq 'fail' ? 101 : 102;
     $db->do('INSERT INTO sales VALUES (?, 1850)', undef, $ticket);
     $db->commit;
-    1;
-};
-unless ($ok) {
-    my $error = $@;
+} catch ($error) {
     $db->rollback;
     die $error unless $mode eq 'fail' && $error =~ /UNIQUE constraint failed/;
     my ($left) = $db->selectrow_array('SELECT COUNT(*) FROM sales');

@@ -1,7 +1,6 @@
 package JobRunner::HTTP;
 
-use strict;
-use warnings;
+use v5.40;
 
 use Future::AsyncAwait;
 use JSON::MaybeXS;
@@ -33,31 +32,25 @@ my %MIME_TYPES = (
 # Path to public directory
 my $PUBLIC_DIR;
 
-sub set_public_dir {
-    my ($dir) = @_;
-
+sub set_public_dir ($dir) {
     $PUBLIC_DIR = $dir;
 }
 
 sub handler {
-    return async sub {
-        my ($scope, $receive, $send) = @_;
+    return async sub ($scope, $receive, $send) {
         my $method = $scope->{method};
         my $path = $scope->{path};
 
         # Route to appropriate handler
         my ($status, $headers, $body);
 
-        eval {
+        try {
             if ($path =~ m{^/api/}) {
                 ($status, $headers, $body) = await _handle_api($method, $path, $receive);
             } else {
                 ($status, $headers, $body) = _handle_static($path);
             }
-        };
-
-        if ($@) {
-            my $error = $@;
+        } catch ($error) {
             warn "HTTP Error: $error";
             ($status, $headers, $body) = (
                 500,
@@ -85,9 +78,7 @@ sub handler {
 # API Handlers
 #
 
-async sub _handle_api {
-    my ($method, $path, $receive) = @_;
-
+async sub _handle_api ($method, $path, $receive) {
     # Parse path
     my @parts = split '/', $path;
     shift @parts;  # Remove empty first element
@@ -143,8 +134,7 @@ async sub _handle_api {
     return _json_response(404, { error => "Not found: $path" });
 }
 
-async sub _create_job {
-    my ($receive) = @_;
+async sub _create_job ($receive) {
     my $body = '';
     while (1) {
         my $event = await $receive->();
@@ -154,8 +144,11 @@ async sub _create_job {
     }
 
     # Parse JSON
-    my $data = eval { $JSON->decode($body) };
-    unless ($data && ref $data eq 'HASH') {
+    my $data;
+    try {
+        $data = $JSON->decode($body);
+        die "Expected a JSON object\n" unless ref $data eq 'HASH';
+    } catch ($error) {
         return _json_response(400, { error => "Invalid JSON body" });
     }
 
@@ -186,9 +179,7 @@ async sub _create_job {
     });
 }
 
-sub _get_job {
-    my ($job_id) = @_;
-
+sub _get_job ($job_id) {
     my $job = get_job($job_id);
 
     unless ($job) {
@@ -198,9 +189,7 @@ sub _get_job {
     return _json_response(200, $job);
 }
 
-sub _cancel_job {
-    my ($job_id) = @_;
-
+sub _cancel_job ($job_id) {
     my $job = get_job($job_id);
 
     unless ($job) {
@@ -223,9 +212,7 @@ sub _cancel_job {
 # Static File Handler
 #
 
-sub _handle_static {
-    my ($path) = @_;
-
+sub _handle_static ($path) {
     # Default to index.html
     $path = '/index.html' if $path eq '/';
 
@@ -267,9 +254,7 @@ sub _handle_static {
 # Response Helpers
 #
 
-sub _json_response {
-    my ($status, $data) = @_;
-
+sub _json_response ($status, $data) {
     return (
         $status,
         [['content-type', 'application/json']],

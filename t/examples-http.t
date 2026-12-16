@@ -4,6 +4,8 @@ use Test2::V0;
 use FindBin;
 use Future;
 
+plan skip_all => 'examples use Perl 5.40' if $] < 5.040;
+
 my %app;
 for my $id (qw(01 03 06 07 08 12)) {
     next if $id eq '08' && !eval { require JSON::MaybeXS; 1 };

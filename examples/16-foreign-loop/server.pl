@@ -1,6 +1,5 @@
 #!/usr/bin/env perl
-use strict;
-use warnings;
+use v5.40;
 # Force IO::Async onto the EV backend for EVERY IO::Async::Loop->new call
 # (the server, and Future::IO's impl, must share one EV-backed loop).
 BEGIN { $ENV{IO_ASYNC_LOOP} = 'EV' }
@@ -10,8 +9,7 @@ use Future::IO::Impl::IOAsync;   # embedder wires the Future::IO backend
 use Future::AsyncAwait;
 use PAGI::Server;
 
-my $app = async sub {
-    my ($scope, $receive, $send) = @_;
+my $app = async sub ($scope, $receive, $send) {
     die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'http';
     # Exercise Future::IO under the foreign loop: if this resolves, Future::IO
     # is ticking on the EV loop. If the request hangs here, it is not.

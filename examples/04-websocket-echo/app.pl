@@ -1,9 +1,7 @@
-use strict;
-use warnings;
+use v5.40;
 use Future::AsyncAwait;
 
-async sub app {
-    my ($scope, $receive, $send) = @_;
+async sub app ($scope, $receive, $send) {
     die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'websocket';
     my $conn = $scope->{'pagi.connection'};
 

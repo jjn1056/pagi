@@ -5,6 +5,8 @@ use Future;
 use Future::IO;
 use FindBin;
 
+plan skip_all => 'examples use Perl 5.40' if $] < 5.040;
+
 # Every asynchronous transition below has an explicit input, timer or send gate.
 $SIG{ALRM} = sub { die "example timed out\n" };
 alarm 20;
@@ -35,7 +37,7 @@ alarm 20;
 }
 
 my %apps;
-my $selectors = $] >= 5.026 && eval { require Future::Selector; 1 };
+my $selectors = eval { require Future::Selector; 1 };
 for my $id (qw(02 04 05 13 18 19 20 21)) {
     next if !$selectors && ($id eq '18' || $id eq '20');
     my ($file) = glob "$FindBin::Bin/../examples/$id-*/app.pl";
@@ -203,7 +205,7 @@ subtest '21 interrupts a long private timer on disconnect' => sub {
 };
 
 subtest '18 input across a held tick and one owner of Close' => sub {
-    plan skip_all => 'requires Perl 5.26 and Future::Selector' unless $selectors;
+    plan skip_all => 'requires Future::Selector' unless $selectors;
     my $app = run_app('18', 2);
     tick();
     deliver({type => 'websocket.receive', text => 'hello'});
@@ -220,7 +222,7 @@ subtest '18 input across a held tick and one owner of Close' => sub {
 };
 
 subtest '20 EOF during a tick waits before the final total' => sub {
-    plan skip_all => 'requires Perl 5.26 and Future::Selector' unless $selectors;
+    plan skip_all => 'requires Future::Selector' unless $selectors;
     my $app = run_app('20', 2);
     tick();
     deliver({type => 'http.request', body => "3\n-1\n", more => 0});

@@ -1,5 +1,4 @@
-use strict;
-use warnings;
+use v5.40;
 use Future::AsyncAwait;
 use Future::IO;
 
@@ -22,9 +21,7 @@ async sub current_reading {
     return scalar(localtime) . ' ' . ('.' x 2000);
 }
 
-async sub app {
-    my ($scope, $receive, $send) = @_;
-
+async sub app ($scope, $receive, $send) {
     die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'sse';
 
     await $send->({

@@ -6,18 +6,15 @@
 # Note: Safari buffers chunked responses until complete (WebKit limitation).
 # Use SSE or WebSockets for cross-browser progressive rendering.
 
-use strict;
-use warnings;
+use v5.40;
 use Future::AsyncAwait;
 use Future::IO;
 
-async sub app {
-    my ($scope, $receive, $send) = @_;
-
+async sub app ($scope, $receive, $send) {
     die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'http';
     my $conn = $scope->{'pagi.connection'};
-    $conn->on_disconnect(sub {
-        warn "Client left early: $_[0]\n";
+    $conn->on_disconnect(sub ($reason, $detail) {
+        warn "Client left early: $reason\n";
     });
 
     # Start the response with chunked encoding and trailers

@@ -1,7 +1,6 @@
 package JobRunner::WebSocket;
 
-use strict;
-use warnings;
+use v5.40;
 
 use Future::AsyncAwait;
 use JSON::MaybeXS;
@@ -18,8 +17,7 @@ my $JSON = JSON::MaybeXS->new->canonical;
 my $serial;
 
 sub handler {
-    return async sub {
-        my ($scope, $receive, $send) = @_;
+    return async sub ($scope, $receive, $send) {
         my $conn = $scope->{'pagi.connection'};
         my $first = await $receive->();
         return unless $first->{type} eq 'websocket.connect';
@@ -30,12 +28,11 @@ sub handler {
         # until middleware finishes with it, even when the browser leaves.
         my $id = ++$serial;
         my (%pending, $sequence, $failure);
-        add_queue_subscriber($id, sub {
+        add_queue_subscriber($id, sub ($event) {
             return unless $conn->is_connected;
             my $key = ++$sequence;
-            my $sent = $pending{$key} = _send_json($send, $_[0]);
-            $sent->on_ready(sub {
-                my ($result) = @_;
+            my $sent = $pending{$key} = _send_json($send, $event);
+            $sent->on_ready(sub ($result) {
                 delete $pending{$key};
                 return unless $result->is_failed;
                 $failure //= scalar $result->failure;
@@ -43,29 +40,30 @@ sub handler {
             });
         });
 
-        my $ok = eval {
+        my $error;
+        try {
             await _send_full_state($send);
             while ($conn->is_connected) {
                 my $event = await $receive->();
                 last if $event->{type} eq 'websocket.disconnect' || !$conn->is_connected;
                 await _handle_message($event->{text}, $send) if defined $event->{text};
             }
-            1;
-        };
-        my $error = $@;
+        } catch ($e) {
+            $error = $e;
+        }
         remove_queue_subscriber($id);
         await Future->wait_all(values %pending) if %pending;
-        warn $failure if !$ok && defined $failure;
-        die $error unless $ok;
+        warn $failure if defined $error && defined $failure;
+        die $error if defined $error;
         die $failure if defined $failure;
     };
 }
 
-async sub _handle_message {
-    my ($text, $send) = @_;
-
-    my $msg = eval { $JSON->decode($text) };
-    return unless $msg && ref $msg eq 'HASH';
+async sub _handle_message ($text, $send) {
+    my $msg;
+    try { $msg = $JSON->decode($text) }
+    catch ($error) { return }
+    return unless ref $msg eq 'HASH';
 
     my $type = $msg->{type} // '';
 
@@ -89,9 +87,7 @@ async sub _handle_message {
     }
 }
 
-async sub _handle_create_job {
-    my ($msg, $send) = @_;
-
+async sub _handle_create_job ($msg, $send) {
     my $job_type = $msg->{job_type};
     my $params = $msg->{params} // {};
 
@@ -120,9 +116,7 @@ async sub _handle_create_job {
     });
 }
 
-async sub _handle_cancel_job {
-    my ($msg, $send) = @_;
-
+async sub _handle_cancel_job ($msg, $send) {
     my $job_id = $msg->{job_id};
 
     unless ($job_id) {
@@ -151,9 +145,7 @@ async sub _handle_cancel_job {
     }
 }
 
-async sub _handle_clear_completed {
-    my ($send) = @_;
-
+async sub _handle_clear_completed ($send) {
     my $count = clear_completed_jobs();
     await _send_json($send, {
         type    => 'jobs_cleared_ack',
@@ -161,9 +153,7 @@ async sub _handle_clear_completed {
     });
 }
 
-async sub _send_full_state {
-    my ($send) = @_;
-
+async sub _send_full_state ($send) {
     await _send_json($send, {
         type      => 'queue_state',
         jobs      => get_all_jobs(),
@@ -173,18 +163,14 @@ async sub _send_full_state {
     });
 }
 
-async sub _send_job_types {
-    my ($send) = @_;
-
+async sub _send_job_types ($send) {
     await _send_json($send, {
         type      => 'job_types',
         job_types => get_job_types(),
     });
 }
 
-async sub _send_json {
-    my ($send, $data) = @_;
-
+async sub _send_json ($send, $data) {
     await $send->({
         type => 'websocket.send',
         text => $JSON->encode($data),

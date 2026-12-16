@@ -1,7 +1,6 @@
 package JobRunner::Worker;
 
-use strict;
-use warnings;
+use v5.40;
 
 use Exporter 'import';
 use Future;
@@ -30,10 +29,7 @@ my $is_running = 0;
 # Worker Control
 #
 
-sub start_worker {
-    my ($max_concurrent) = @_;
-    $max_concurrent //= 3;
-
+sub start_worker ($max_concurrent //= 3) {
     return if $is_running;
 
     $concurrency = $max_concurrent;
@@ -46,8 +42,8 @@ sub start_worker {
         }
     })->();
 
-    $worker_tick->on_fail(sub {
-        warn "[worker] tick loop stopped: $_[0]";
+    $worker_tick->on_fail(sub ($error, @) {
+        warn "[worker] tick loop stopped: $error";
     });
 
     return 1;
@@ -84,13 +80,15 @@ sub _check_queue {
     my $job_id = pop_next_job() or return;
     my $job = get_job($job_id);
     my $cancelled = sub { $job->{status} eq 'cancelled' };
-    my $progress = sub { update_progress($job_id, @_) unless $cancelled->() };
+    my $progress = sub ($percent, $message) {
+        update_progress($job_id, $percent, $message) unless $cancelled->();
+    };
     my $work = $running{$job_id} = execute_job($job, $progress, $cancelled);
     _broadcast_worker_stats();
-    $work->on_done(sub {
-        complete_job($job_id, $_[0]) unless $cancelled->();
-    })->on_fail(sub {
-        fail_job($job_id, "$_[0]") unless $cancelled->();
+    $work->on_done(sub ($result) {
+        complete_job($job_id, $result) unless $cancelled->();
+    })->on_fail(sub ($error, @) {
+        fail_job($job_id, "$error") unless $cancelled->();
     })->on_ready(sub {
         delete $running{$job_id};
         $total_processed++;

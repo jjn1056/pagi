@@ -11,17 +11,19 @@ You can save an application as F<app.pl> or use an individual helper in
 your own handler. See F<examples/> for runnable applications and
 L<PAGI::Tutorial> for a step-by-step introduction.
 
+These recipes and the applications in F<examples/> use Perl 5.40 for
+signatures and C<try>/C<catch>. PAGI itself requires Perl 5.24 or later.
+The examples in L<PAGI::Tutorial> run on Perl 5.24.
+
 =head2 The shape of an application
 
 A PAGI application is a file that returns an C<async sub>. Here is the smallest
 complete one, in full:
 
-    use v5.24;
-    use warnings;
+    use v5.40;
     use Future::AsyncAwait;
 
-    my $app = async sub {
-        my ($scope, $receive, $send) = @_;
+    my $app = async sub ($scope, $receive, $send) {
         die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'http';
 
         await $send->({
@@ -58,8 +60,7 @@ routing, path parameters, and genuinely non-blocking async dispatch -- in about
 fifty lines of plain Perl, and an application that uses it never touches the
 protocol at all:
 
-    use v5.24;
-    use warnings;
+    use v5.40;
     use Future::AsyncAwait;
     use Future::IO;
 
@@ -67,14 +68,12 @@ protocol at all:
 
     $app->get('/' => sub { "Hello from a web framework built on PAGI!\n" });
 
-    $app->get('/hello/:name' => sub {
-        my ($req) = @_;
+    $app->get('/hello/:name' => sub ($req) {
         "Hello, $req->{params}{name}!\n";
     });
 
     # An async handler awaits slow work without blocking other requests:
-    $app->get('/slow/:secs' => async sub {
-        my ($req) = @_;
+    $app->get('/slow/:secs' => async sub ($req) {
         await Future::IO->sleep( $req->{params}{secs} );
         "Done.\n";
     });
@@ -103,12 +102,10 @@ I<Example: F<examples/03-request-body>>
 The request body arrives as a stream of C<http.request> events. Keep calling
 C<$receive> until one has C<< more >> false, accumulating as you go:
 
-    use v5.24;
-    use warnings;
+    use v5.40;
     use Future::AsyncAwait;
 
-    my $app = async sub {
-        my ($scope, $receive, $send) = @_;
+    my $app = async sub ($scope, $receive, $send) {
         die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'http';
 
         my $body = '';
@@ -149,17 +146,15 @@ Await every send, including middleware work. Check the connection before
 sending a chunk and again when the send finishes, before starting the
 next pause or sending trailers. C<on_disconnect> takes care of logging.
 
-    use v5.24;
-    use warnings;
+    use v5.40;
     use Future::AsyncAwait;
     use Future::IO;
 
-    my $app = async sub {
-        my ($scope, $receive, $send) = @_;
+    my $app = async sub ($scope, $receive, $send) {
         die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'http';
         my $conn = $scope->{'pagi.connection'};
-        $conn->on_disconnect(sub {
-            warn "Client left early: $_[0]\n";
+        $conn->on_disconnect(sub ($reason, $detail) {
+            warn "Client left early: $reason\n";
         });
 
         await $send->({
@@ -200,13 +195,11 @@ PAGI is precise about where text is decoded for you and where you get raw bytes.
 This complete handler echoes a C<?text=...> query parameter back with a
 character count:
 
-    use v5.24;
-    use warnings;
+    use v5.40;
     use Future::AsyncAwait;
     use Encode qw(decode_utf8 encode_utf8);
 
-    my $app = async sub {
-        my ($scope, $receive, $send) = @_;
+    my $app = async sub ($scope, $receive, $send) {
         die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'http';
 
         # $scope->{path} is already UTF-8-decoded per the spec. The query string
@@ -267,10 +260,11 @@ A borrowed feed may serve other clients. Stop only your subscription.
     async sub send_next ($scope, $send, $feed) {
         my $conn = $scope->{'pagi.connection'};
         my $registration = $conn->on_end(sub { $feed->stop });
-        my $event = eval { await $feed->next_item };
-        my $error = $@;
+        my ($event, $error);
+        try { $event = await $feed->next_item }
+        catch ($e) { $error = $e }
         $registration->remove;
-        die $error if $error;
+        die $error if defined $error;
         return unless $conn->is_connected && defined $event;
         await $send->({ type => 'sse.send', data => $event });
     }
@@ -292,8 +286,7 @@ that failure. Give required work its own timeout.
     use Future::AsyncAwait;
 
     async sub send_with_audit ($app, $audit, $scope, $receive, $send) {
-        my $wrapped = async sub {
-            my ($event) = @_;
+        my $wrapped = async sub ($event) {
             await $send->($event);
             await $audit->record($event);
         };
@@ -311,10 +304,11 @@ the final result, even when there is nobody left to receive it.
     # In a separate preview handler
     my $job = $reports->start_preview;
     my $registration = $conn->on_end(sub { $job->stop });
-    my $result = eval { await $job->finished };
-    my $error = $@;
+    my ($result, $error);
+    try { $result = await $job->finished }
+    catch ($e) { $error = $e }
     $registration->remove;
-    die $error if $error;
+    die $error if defined $error;
     return unless $conn->is_connected;
 
 A stop request cannot interrupt synchronous code blocking the loop.
@@ -387,12 +381,10 @@ sending C<websocket.send>, until C<websocket.disconnect>. If the client leaves
 during the handshake, the first event is C<websocket.disconnect> instead, and
 there is nothing to accept. Unlike HTTP, one scope spans the whole connection:
 
-    use v5.24;
-    use warnings;
+    use v5.40;
     use Future::AsyncAwait;
 
-    my $app = async sub {
-        my ($scope, $receive, $send) = @_;
+    my $app = async sub ($scope, $receive, $send) {
         die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'websocket';
 
         my $event = await $receive->();
@@ -418,12 +410,10 @@ there is nothing to accept. Unlike HTTP, one scope spans the whole connection:
 To reject a handshake, send C<http.response.start> and C<http.response.body>
 and return. This example sends a C<401> with a C<WWW-Authenticate> header.
 
-    use v5.24;
-    use warnings;
+    use v5.40;
     use Future::AsyncAwait;
 
-    my $app = async sub {
-        my ($scope, $receive, $send) = @_;
+    my $app = async sub ($scope, $receive, $send) {
         die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'websocket';
 
         my $first = await $receive->();
@@ -460,13 +450,11 @@ Send three events a second apart. If the client leaves during a pause,
 the handler can wait for the rest of that second. Check the connection
 again before sending the event.
 
-    use v5.24;
-    use warnings;
+    use v5.40;
     use Future::AsyncAwait;
     use Future::IO;
 
-    my $app = async sub {
-        my ($scope, $receive, $send) = @_;
+    my $app = async sub ($scope, $receive, $send) {
         die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'sse';
         my $conn = $scope->{'pagi.connection'};
         await $send->({type => 'sse.start', status => 200});
@@ -499,28 +487,27 @@ return as soon as the tab closes, even if it just started the timer.
 This local C<elapsed> helper uses raw PAGI. It creates a fresh timer
 for each pause, so this handler can safely cancel it.
 
-    use v5.24;
-    use warnings;
+    use v5.40;
     use Future::AsyncAwait;
     use Future::IO;
 
-    async sub elapsed {
-        my ($conn, $seconds) = @_;
+    async sub elapsed ($conn, $seconds) {
         return 0 unless $conn->is_connected;
 
         my $timer = Future::IO->sleep($seconds);
         my $registration = $conn->on_end(sub { $timer->cancel unless $timer->is_ready });
         $timer->on_ready(sub { $registration->remove });
 
-        my $ok = eval { await $timer; 1 };
-        my $error = $@;
-        return 0 if $timer->is_cancelled && !$conn->is_connected;
-        die $error unless $ok;
+        try {
+            await $timer;
+        } catch ($error) {
+            return 0 if $timer->is_cancelled && !$conn->is_connected;
+            die $error;
+        }
         return 1;
     }
 
-    my $app = async sub {
-        my ($scope, $receive, $send) = @_;
+    my $app = async sub ($scope, $receive, $send) {
         my $conn = $scope->{'pagi.connection'};
         await $send->({ type => 'sse.start', status => 200 });
 
@@ -554,12 +541,10 @@ in the call stack can stop the stream in place, and you can attach a
 server-side C<reason> for your logs and metrics. The C<reason> is never sent
 to the client (SSE has no close frame).
 
-    use v5.24;
-    use warnings;
+    use v5.40;
     use Future::AsyncAwait;
 
-    async sub stream_until_done {
-        my ($conn, $send, $source) = @_;
+    async sub stream_until_done ($conn, $send, $source) {
         # This private source wakes its reader on stop.
         $conn->on_end(sub { $source->stop });
         while ($conn->is_connected) {
@@ -590,16 +575,12 @@ Because the close is an event on C<$send>, middleware can observe it. Wrap
 C<$send> to fan close reasons out to metrics or tracing without touching the
 application:
 
-    use v5.24;
-    use warnings;
+    use v5.40;
     use Future::AsyncAwait;
 
-    sub observe_sse_closes {
-        my ($app) = @_;
-        return async sub {
-            my ($scope, $receive, $send) = @_;
-            my $wrapped = async sub {
-                my ($event) = @_;
+    sub observe_sse_closes ($app) {
+        return async sub ($scope, $receive, $send) {
+            my $wrapped = async sub ($event) {
                 metric_inc('sse_close', { reason => $event->{reason} // 'unspecified' })
                     if ($event->{type} // '') eq 'sse.close';
                 return await $send->($event);   # forward unchanged
@@ -631,12 +612,10 @@ feed, skip an update when the client is already behind, because it will get the
 next, fresher one. Here C<next_update> can wait indefinitely. It returns a
 fresh, cancellable wait for this client alone.
 
-    use v5.24;
-    use warnings;
+    use v5.40;
     use Future::AsyncAwait;
 
-    my $app = async sub {
-        my ($scope, $receive, $send) = @_;
+    my $app = async sub ($scope, $receive, $send) {
         die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'websocket';
 
         my $first = await $receive->();
@@ -651,9 +630,13 @@ fresh, cancellable wait for this client alone.
         $conn->on_end(sub { $wait->cancel if $wait && !$wait->is_ready });
         while ($conn->is_connected) {
             $wait = next_update();
-            my $update = eval { await $wait };
-            last if $wait->is_cancelled && !$conn->is_connected;
-            die $@ if $@;
+            my $update;
+            try {
+                $update = await $wait;
+            } catch ($error) {
+                last if $wait->is_cancelled && !$conn->is_connected;
+                die $error;
+            }
             last unless $conn->is_connected && defined $update;
 
             my $buffered = $transport ? $transport->buffered_amount : 0;
@@ -682,12 +665,10 @@ supplies a transport it supports both watermark callbacks. C<on_high_water>
 pauses the source when the buffer reaches the high mark. C<on_drain>
 resumes it when the buffer falls below the low mark.
 
-    use v5.24;
-    use warnings;
+    use v5.40;
     use Future::AsyncAwait;
 
-    my $app = async sub {
-        my ($scope, $receive, $send) = @_;
+    my $app = async sub ($scope, $receive, $send) {
         die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'sse';
 
         await $send->({
@@ -700,7 +681,8 @@ resumes it when the buffer falls below the low mark.
         return unless $conn->is_connected;
         my $feed = subscribe_to_feed();
         my @registrations = ($conn->on_end(sub { $feed->stop }));
-        my $ok = eval {
+        my $error;
+        try {
             if (my $transport = $scope->{'pagi.transport'}) {
                 push @registrations, $transport->on_high_water(sub { $feed->pause });
                 push @registrations, $transport->on_drain(sub { $feed->resume });
@@ -712,15 +694,18 @@ resumes it when the buffer falls below the low mark.
                 await $send->({ type => 'sse.send', data => $data });
             }
             await $send->({ type => 'sse.close' }) if $conn->is_connected;
-            1;
-        };
-        my $error = $@;
+        } catch ($e) {
+            $error = $e;
+        }
+
         $_->remove for @registrations;
-        my $released = eval { await $feed->cancel; 1 };
-        my $cleanup_error = $@;
-        warn $cleanup_error if !$released && !$ok;
-        die $error unless $ok;
-        die $cleanup_error unless $released;
+        try {
+            await $feed->cancel;
+        } catch ($cleanup_error) {
+            die $cleanup_error unless defined $error;
+            warn $cleanup_error;
+        }
+        die $error if defined $error;
     };
 
     $app;
@@ -753,13 +738,10 @@ The C<lifespan> scope runs once per process, around startup and shutdown. Reply
 to each event, and use it to build state that later requests read from
 C<< $scope->{state} >>. This complete app handles both scope types:
 
-    use v5.24;
-    use warnings;
+    use v5.40;
     use Future::AsyncAwait;
 
-    my $app = async sub {
-        my ($scope, $receive, $send) = @_;
-
+    my $app = async sub ($scope, $receive, $send) {
         if ($scope->{type} eq 'lifespan') {
             my $state = $scope->{state} //= {};
             while (1) {
@@ -849,12 +831,10 @@ Servers advertise optional capabilities in C<< $scope->{extensions} >>; always
 check for one before using it. C<fullflush> pushes buffered bytes to the client
 immediately:
 
-    use v5.24;
-    use warnings;
+    use v5.40;
     use Future::AsyncAwait;
 
-    my $app = async sub {
-        my ($scope, $receive, $send) = @_;
+    my $app = async sub ($scope, $receive, $send) {
         die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'http';
 
         my $supports_fullflush = exists $scope->{extensions}{fullflush};
@@ -890,12 +870,10 @@ When the connection is over TLS and the server supports the extension,
 C<< $scope->{extensions}{tls} >> carries the connection's security metadata; the
 key is absent for cleartext connections:
 
-    use v5.24;
-    use warnings;
+    use v5.40;
     use Future::AsyncAwait;
 
-    my $app = async sub {
-        my ($scope, $receive, $send) = @_;
+    my $app = async sub ($scope, $receive, $send) {
         die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'http';
 
         my $tls  = $scope->{extensions}{tls};
@@ -976,16 +954,12 @@ the event it is handed -- the application may send the same header list for
 every response -- so it sends a new event with what it changed (see
 L<PAGI::Spec/Middleware>):
 
-  use v5.24;
-  use warnings;
+  use v5.40;
   use Future::AsyncAwait;
 
-  sub with_powered_by {
-      my ($app) = @_;
-      return async sub {
-          my ($scope, $receive, $send) = @_;
-          my $wrapped_send = async sub {
-              my ($event) = @_;
+  sub with_powered_by ($app) {
+      return async sub ($scope, $receive, $send) {
+          my $wrapped_send = async sub ($event) {
               if ($event->{type} eq 'http.response.start') {
                   $event = {
                       %$event,
@@ -1004,14 +978,11 @@ Scope edits travel only inward: a key an inner layer adds never reaches the
 layers outside it. To hear back from inner layers, an outer layer seeds a
 reference before calling inward, and reads it after:
 
-  use v5.24;
-  use warnings;
+  use v5.40;
   use Future::AsyncAwait;
 
-  sub with_handler_log {
-      my ($app) = @_;
-      return async sub {
-          my ($scope, $receive, $send) = @_;
+  sub with_handler_log ($app) {
+      return async sub ($scope, $receive, $send) {
           my $report = {};                                    # seeded here
           my $inner  = { %$scope, 'myapp.report' => $report };
           await $app->($inner, $receive, $send);

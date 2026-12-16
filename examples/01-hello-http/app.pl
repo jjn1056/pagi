@@ -1,9 +1,7 @@
-use strict;
-use warnings;
+use v5.40;
 use Future::AsyncAwait;
 
-my $app = async sub {
-    my ($scope, $receive, $send) = @_;
+my $app = async sub ($scope, $receive, $send) {
     die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'http';
 
     await $send->({

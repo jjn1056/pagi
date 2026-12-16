@@ -51,7 +51,7 @@ top-level `state` key (e.g. `$state->{count}++` in a request would change only
 that request's copy and silently desync the rest). The hub encapsulates the
 rule: it owns its waiter list and only ever mutates it in place.
 
-Requires Perl 5.26 or newer and `Future::Selector`. See the local [cpanfile](cpanfile).
+Requires Perl 5.40 or newer and `Future::Selector`. See the local [cpanfile](cpanfile).
 
 ## Quick Start
 

@@ -1,7 +1,6 @@
 package JobRunner::Queue;
 
-use strict;
-use warnings;
+use v5.40;
 
 use Exporter 'import';
 use Time::HiRes qw(time);
@@ -39,10 +38,7 @@ use constant {
 # Job Lifecycle
 #
 
-sub create_job {
-    my ($type, $params) = @_;
-    $params //= {};
-
+sub create_job ($type, $params //= {}) {
     my $job_id = ++$job_counter;
 
     my $job = {
@@ -66,9 +62,7 @@ sub create_job {
     return $job_id;
 }
 
-sub get_job {
-    my ($job_id) = @_;
-
+sub get_job ($job_id) {
     return $jobs{$job_id};
 }
 
@@ -76,9 +70,7 @@ sub get_all_jobs {
     return [ map { _job_summary($_) } values %jobs ];
 }
 
-sub update_job {
-    my ($job_id, $updates) = @_;
-
+sub update_job ($job_id, $updates) {
     my $job = $jobs{$job_id} or return;
 
     for my $key (keys %$updates) {
@@ -88,9 +80,7 @@ sub update_job {
     return $job;
 }
 
-sub cancel_job {
-    my ($job_id) = @_;
-
+sub cancel_job ($job_id) {
     my $job = $jobs{$job_id} or return 0;
 
     # Can only cancel pending or running jobs
@@ -148,9 +138,7 @@ sub pop_next_job {
     return $job_id;
 }
 
-sub complete_job {
-    my ($job_id, $result) = @_;
-
+sub complete_job ($job_id, $result) {
     my $job = $jobs{$job_id} or return;
 
     delete $running_jobs{$job_id};
@@ -175,9 +163,7 @@ sub complete_job {
     });
 }
 
-sub fail_job {
-    my ($job_id, $error) = @_;
-
+sub fail_job ($job_id, $error) {
     my $job = $jobs{$job_id} or return;
 
     delete $running_jobs{$job_id};
@@ -201,9 +187,7 @@ sub fail_job {
 # Progress Tracking
 #
 
-sub update_progress {
-    my ($job_id, $percent, $message) = @_;
-
+sub update_progress ($job_id, $percent, $message) {
     my $job = $jobs{$job_id} or return;
 
     $job->{progress} = {
@@ -223,9 +207,7 @@ sub update_progress {
     });
 }
 
-sub get_progress {
-    my ($job_id) = @_;
-
+sub get_progress ($job_id) {
     my $job = $jobs{$job_id} or return;
     return $job->{progress};
 }
@@ -234,33 +216,25 @@ sub get_progress {
 # Queue Subscribers (for WebSocket clients watching the queue)
 #
 
-sub add_queue_subscriber {
-    my ($id, $send_cb) = @_;
-
+sub add_queue_subscriber ($id, $send_cb) {
     $queue_subscribers{$id} = $send_cb;
 }
 
-sub remove_queue_subscriber {
-    my ($id) = @_;
-
+sub remove_queue_subscriber ($id) {
     delete $queue_subscribers{$id};
 }
 
-sub broadcast_queue_event {
-    my ($event_type, $data) = @_;
-
+sub broadcast_queue_event ($event_type, $data) {
     for my $id (keys %queue_subscribers) {
         my $send_cb = $queue_subscribers{$id};
         next unless $send_cb;
 
-        eval {
+        try {
             $send_cb->({
                 type => $event_type,
                 data => $data,
             });
-        };
-
-        if ($@) {
+        } catch ($error) {
             # Remove dead subscriber
             delete $queue_subscribers{$id};
         }
@@ -271,37 +245,29 @@ sub broadcast_queue_event {
 # Job Subscribers (for SSE clients watching specific jobs)
 #
 
-sub add_job_subscriber {
-    my ($job_id, $subscriber_id, $send_cb) = @_;
-
+sub add_job_subscriber ($job_id, $subscriber_id, $send_cb) {
     $job_subscribers{$job_id} //= {};
     $job_subscribers{$job_id}{$subscriber_id} = $send_cb;
 }
 
-sub remove_job_subscriber {
-    my ($job_id, $subscriber_id) = @_;
-
+sub remove_job_subscriber ($job_id, $subscriber_id) {
     return unless $job_subscribers{$job_id};
     delete $job_subscribers{$job_id}{$subscriber_id};
 
     # Clean up empty subscriber lists
-    delete $job_subscribers{$job_id} unless keys %{$job_subscribers{$job_id}};
+    delete $job_subscribers{$job_id} unless keys $job_subscribers{$job_id}->%*;
 }
 
-sub broadcast_job_event {
-    my ($job_id, $event_type, $data) = @_;
-
+sub broadcast_job_event ($job_id, $event_type, $data) {
     my $subs = $job_subscribers{$job_id} or return;
 
     for my $id (keys %$subs) {
         my $send_cb = $subs->{$id};
         next unless $send_cb;
 
-        eval {
+        try {
             $send_cb->($event_type, $data);
-        };
-
-        if ($@) {
+        } catch ($error) {
             delete $subs->{$id};
         }
     }
@@ -357,9 +323,7 @@ sub clear_completed_jobs {
 # Helper Functions
 #
 
-sub _job_summary {
-    my ($job) = @_;
-
+sub _job_summary ($job) {
     return {
         id         => $job->{id},
         type       => $job->{type},

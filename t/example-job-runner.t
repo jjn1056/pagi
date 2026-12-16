@@ -6,6 +6,8 @@ use Future;
 use Future::IO;
 use lib "$FindBin::Bin/../examples/11-job-runner/lib";
 
+plan skip_all => 'examples use Perl 5.40' if $] < 5.040;
+
 plan skip_all => 'job runner needs JSON::MaybeXS' unless eval { require JSON::MaybeXS; 1 };
 require JobRunner::Queue;
 my $app = do "$FindBin::Bin/../examples/11-job-runner/app.pl" or die $@ || $!;

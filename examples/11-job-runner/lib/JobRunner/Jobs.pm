@@ -1,7 +1,6 @@
 package JobRunner::Jobs;
 
-use strict;
-use warnings;
+use v5.40;
 
 use Exporter 'import';
 use Future;
@@ -104,9 +103,7 @@ sub get_job_types {
     ];
 }
 
-sub get_job_type {
-    my ($name) = @_;
-
+sub get_job_type ($name) {
     return $JOB_TYPES{$name};
 }
 
@@ -114,19 +111,15 @@ sub get_job_type {
 # Parameter Validation
 #
 
-sub validate_job_params {
-    my ($type_name, $params) = @_;
-
+sub validate_job_params ($type_name, $params //= {}) {
     my $job_type = $JOB_TYPES{$type_name};
 
     unless ($job_type) {
         return (0, "Unknown job type: $type_name");
     }
 
-    $params //= {};
-
     # Validate each defined parameter
-    for my $param_def (@{$job_type->{params}}) {
+    for my $param_def ($job_type->{params}->@*) {
         my $name = $param_def->{name};
         my $value = $params->{$name} // $param_def->{default};
 
@@ -178,9 +171,7 @@ sub validate_job_params {
 # Job Execution
 #
 
-sub execute_job {
-    my ($job, $progress_cb, $cancel_check) = @_;
-
+sub execute_job ($job, $progress_cb, $cancel_check) {
     my $job_type = $JOB_TYPES{$job->{type}};
 
     unless ($job_type) {
@@ -194,9 +185,7 @@ sub execute_job {
 # Job Type Implementations
 #
 
-async sub _execute_countdown {
-    my ($job, $progress_cb, $cancel_check) = @_;
-
+async sub _execute_countdown ($job, $progress_cb, $cancel_check) {
     my $seconds = $job->{params}{seconds} // 10;
     my $remaining = $seconds;
 
@@ -226,9 +215,7 @@ async sub _execute_countdown {
     };
 }
 
-async sub _execute_prime {
-    my ($job, $progress_cb, $cancel_check) = @_;
-
+async sub _execute_prime ($job, $progress_cb, $cancel_check) {
     my $limit = $job->{params}{limit} // 1000;
     my @primes;
     my $checked = 0;
@@ -271,9 +258,7 @@ async sub _execute_prime {
     };
 }
 
-async sub _execute_fibonacci {
-    my ($job, $progress_cb, $cancel_check) = @_;
-
+async sub _execute_fibonacci ($job, $progress_cb, $cancel_check) {
     my $count = $job->{params}{count} // 20;
     my @fib = (0, 1);
 
@@ -299,9 +284,7 @@ async sub _execute_fibonacci {
     };
 }
 
-async sub _execute_echo {
-    my ($job, $progress_cb, $cancel_check) = @_;
-
+async sub _execute_echo ($job, $progress_cb, $cancel_check) {
     my $message = $job->{params}{message} // 'Hello, World!';
     my $delay = $job->{params}{delay} // 3;
 

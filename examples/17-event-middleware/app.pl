@@ -1,4 +1,4 @@
-use v5.26;
+use v5.40;
 use Future;
 use Future::AsyncAwait;
 use Future::IO;
@@ -7,31 +7,26 @@ use Future::Selector;
 # Deliver typed ticks through $receive so layers inside this middleware
 # can handle them like protocol events. Example 14 subscribes in the app.
 package EventHub {
-    sub new       { bless { count => 0, waiters => [] }, shift }
-    sub next_tick {
-        my ($self) = @_;
+    sub new ($class) { bless { count => 0, waiters => [] }, $class }
+    sub next_tick ($self) {
         my $tick = Future->new;
-        push @{ $self->{waiters} }, $tick;
+        push $self->{waiters}->@*, $tick;
         return $tick;
     }
 
-    sub publish {
-        my ($self) = @_;
+    sub publish ($self) {
         my $count = ++$self->{count};
         # Waking a reader can immediately subscribe it to the next tick.
-        for my $tick (splice @{ $self->{waiters} }) {
+        for my $tick (splice $self->{waiters}->@*) {
             $tick->done($count) unless $tick->is_ready;
         }
     }
 }
 
-sub with_ticks {
-    my ($inner) = @_;
+sub with_ticks ($inner) {
     my $hub;   # created on lifespan startup; one per worker, shared by all scopes
 
-    return async sub {
-        my ($scope, $receive, $send) = @_;
-
+    return async sub ($scope, $receive, $send) {
         # The middleware owns the lifespan: it starts and runs the ticker here,
         # rooted in this frame, so the inner app never sees lifespan at all.
         if ($scope->{type} eq 'lifespan') {
@@ -90,8 +85,7 @@ sub with_ticks {
 }
 
 # The inner app only needs the event types.
-my $app = async sub {
-    my ($scope, $receive, $send) = @_;
+my $app = async sub ($scope, $receive, $send) {
     die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'http';
 
     await $send->({

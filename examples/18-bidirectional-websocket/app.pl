@@ -1,11 +1,10 @@
-use v5.26;
+use v5.40;
 use Future;
 use Future::AsyncAwait;
 use Future::IO;
 use Future::Selector;
 
-async sub app {
-    my ($scope, $receive, $send) = @_;
+async sub app ($scope, $receive, $send) {
     die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'websocket';
     my $conn = $scope->{'pagi.connection'};
 
@@ -62,15 +61,17 @@ async sub app {
     });
 
     my $close;
-    eval { $close = await $loop; 1 } or do {
-        my $error = $@;
+    try {
+        $close = await $loop;
+    } catch ($error) {
         if ($input) {
             # Wake a parked read and report any second failure separately.
             $conn->abort('output failed') unless $input->is_ready;
-            eval { await $input; 1 } or warn $@;
+            try { await $input }
+            catch ($read_error) { warn $read_error }
         }
         die $error;
-    };
+    }
     await $input if $input;
     await $send->({ type => 'websocket.close', code => 1000 }) if $close;
 }

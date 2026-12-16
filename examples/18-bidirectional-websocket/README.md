@@ -16,7 +16,7 @@ On exit the loop releases its timer and end observer. The handler awaits
 any receive still in middleware. If output fails, it aborts the scope to
 wake a parked server read and reports any second failure separately.
 
-Requires Perl 5.26 or newer and `Future::Selector`. See the local [cpanfile](cpanfile).
+Requires Perl 5.40 or newer and `Future::Selector`. See the local [cpanfile](cpanfile).
 
 ## Quick Start
 

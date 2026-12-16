@@ -1,5 +1,5 @@
 # Run: perl server.pl   (then curl localhost:5016)
-requires 'perl', '5.024';
+requires 'perl', '5.040';
 requires 'IO::Async';
 requires 'IO::Async::Loop::EV';
 requires 'EV';
