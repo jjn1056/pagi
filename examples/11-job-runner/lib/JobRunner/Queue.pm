@@ -5,7 +5,6 @@ use warnings;
 
 use Exporter 'import';
 use Time::HiRes qw(time);
-use Scalar::Util qw(weaken);
 
 our @EXPORT_OK = qw(
     create_job get_job get_all_jobs update_job cancel_job
@@ -26,8 +25,6 @@ my $job_counter = 0;    # Auto-incrementing job ID
 # Subscribers for real-time updates
 my %queue_subscribers;  # subscriber_id => send_cb (for queue-wide events)
 my %job_subscribers;    # job_id => { subscriber_id => send_cb } (for per-job progress)
-
-# Event loop reference
 
 # Job statuses
 use constant {
@@ -76,8 +73,6 @@ sub get_job {
 }
 
 sub get_all_jobs {
-    my () = @_;
-
     return [ map { _job_summary($_) } values %jobs ];
 }
 
@@ -127,20 +122,14 @@ sub cancel_job {
 #
 
 sub get_pending_jobs {
-    my () = @_;
-
     return [ @pending_queue ];
 }
 
 sub get_running_jobs {
-    my () = @_;
-
     return [ keys %running_jobs ];
 }
 
 sub pop_next_job {
-    my () = @_;
-
     return unless @pending_queue;
 
     my $job_id = shift @pending_queue;
@@ -323,8 +312,6 @@ sub broadcast_job_event {
 #
 
 sub get_queue_stats {
-    my () = @_;
-
     my $pending   = scalar @pending_queue;
     my $running   = scalar keys %running_jobs;
     my $completed = 0;
@@ -348,8 +335,6 @@ sub get_queue_stats {
 }
 
 sub clear_completed_jobs {
-    my () = @_;
-
     my @to_delete;
 
     for my $job_id (keys %jobs) {

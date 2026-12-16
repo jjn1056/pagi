@@ -12,7 +12,7 @@ use JobRunner::Queue qw(
     create_job get_job get_all_jobs cancel_job
     get_queue_stats clear_completed_jobs
 );
-use JobRunner::Jobs qw(get_job_types get_job_type validate_job_params);
+use JobRunner::Jobs qw(get_job_types validate_job_params);
 use JobRunner::Worker qw(get_worker_stats);
 
 my $JSON = JSON::MaybeXS->new->utf8->canonical->allow_nonref;
@@ -40,7 +40,7 @@ sub set_public_dir {
 }
 
 sub handler {
-    return async sub  {
+    return async sub {
         my ($scope, $receive, $send) = @_;
         my $method = $scope->{method};
         my $path = $scope->{path};
@@ -50,9 +50,9 @@ sub handler {
 
         eval {
             if ($path =~ m{^/api/}) {
-                ($status, $headers, $body) = await _handle_api($method, $path, $scope, $receive);
+                ($status, $headers, $body) = await _handle_api($method, $path, $receive);
             } else {
-                ($status, $headers, $body) = await _handle_static($path);
+                ($status, $headers, $body) = _handle_static($path);
             }
         };
 
@@ -66,7 +66,7 @@ sub handler {
             );
         }
 
-        # Send response
+        return unless defined $status;  # disconnected during upload
         await $send->({
             type    => 'http.response.start',
             status  => $status,
@@ -86,7 +86,7 @@ sub handler {
 #
 
 async sub _handle_api {
-    my ($method, $path, $scope, $receive) = @_;
+    my ($method, $path, $receive) = @_;
 
     # Parse path
     my @parts = split '/', $path;
@@ -119,7 +119,7 @@ async sub _handle_api {
 
         # POST /api/jobs
         if ($method eq 'POST' && !$job_id) {
-            return await _create_job($scope, $receive);
+            return await _create_job($receive);
         }
 
         # GET /api/jobs/:id
@@ -144,18 +144,13 @@ async sub _handle_api {
 }
 
 async sub _create_job {
-    my ($scope, $receive) = @_;
-
-    # Read request body
+    my ($receive) = @_;
     my $body = '';
     while (1) {
         my $event = await $receive->();
-        if ($event->{type} eq 'http.request') {
-            $body .= $event->{body} // '';
-            last unless $event->{more};
-        } else {
-            last;
-        }
+        return if $event->{type} eq 'http.disconnect';
+        $body .= $event->{body} // '';
+        last unless $event->{more};
     }
 
     # Parse JSON
@@ -228,7 +223,7 @@ sub _cancel_job {
 # Static File Handler
 #
 
-async sub _handle_static {
+sub _handle_static {
     my ($path) = @_;
 
     # Default to index.html

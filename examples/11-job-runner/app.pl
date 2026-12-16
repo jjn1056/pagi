@@ -12,36 +12,19 @@ use JobRunner::HTTP;
 use JobRunner::SSE;
 use JobRunner::WebSocket;
 
-# Determine public directory
-my $app_dir = dirname(__FILE__);
-my $public_dir = File::Spec->catdir($app_dir, 'public');
-JobRunner::HTTP::set_public_dir($public_dir);
+JobRunner::HTTP::set_public_dir(File::Spec->catdir(dirname(__FILE__), 'public'));
 
-# Get handlers
-my $http_handler = JobRunner::HTTP::handler();
-my $sse_handler = JobRunner::SSE::handler();
-my $ws_handler = JobRunner::WebSocket::handler();
+my %handlers = (
+    http      => JobRunner::HTTP::handler(),
+    sse       => JobRunner::SSE::handler(),
+    websocket => JobRunner::WebSocket::handler(),
+    lifespan  => \&_handle_lifespan,
+);
 
-# Main application
-my $app = async sub  {
-        my ($scope, $receive, $send) = @_;
-    my $type = $scope->{type};
-
-    if ($type eq 'lifespan') {
-        await _handle_lifespan($scope, $receive, $send);
-    }
-    elsif ($type eq 'http') {
-        await $http_handler->($scope, $receive, $send);
-    }
-    elsif ($type eq 'websocket') {
-        await $ws_handler->($scope, $receive, $send);
-    }
-    elsif ($type eq 'sse') {
-        await $sse_handler->($scope, $receive, $send);
-    }
-    else {
-        die "Unsupported scope type: $type";
-    }
+my $app = async sub {
+    my ($scope, $receive, $send) = @_;
+    my $handle = $handlers{$scope->{type}} or die "Unsupported scope type: $scope->{type}";
+    await $handle->($scope, $receive, $send);
 };
 
 async sub _handle_lifespan {
@@ -49,37 +32,17 @@ async sub _handle_lifespan {
 
     while (1) {
         my $event = await $receive->();
-        my $event_type = $event->{type};
-
-        if ($event_type eq 'lifespan.startup') {
-            eval {
-                # No event loop is named here. The worker paces itself with
-                # Future::IO, which dispatches to whichever implementation the
-                # server bound at startup, so this application runs unchanged
-                # under any conforming PAGI server.
-                start_worker(3);
-
-                warn "[lifespan] Job Runner started (worker concurrency: 3)";
-            };
-
-            if ($@) {
-                await $send->({
-                    type    => 'lifespan.startup.failed',
-                    message => "$@",
-                });
-                return;
-            }
-
+        if ($event->{type} eq 'lifespan.startup') {
+            my $ok = eval { start_worker(3); 1 };
+            return await $send->({ type => 'lifespan.startup.failed', message => "$@" }) unless $ok;
+            warn "[lifespan] Job Runner started (worker concurrency: 3)\n";
             await $send->({ type => 'lifespan.startup.complete' });
         }
-        elsif ($event_type eq 'lifespan.shutdown') {
-            eval {
-                stop_worker();
-                warn "[lifespan] Job Runner stopped";
-            };
-
-            await $send->({ type => 'lifespan.shutdown.complete' });
-            return;
+        elsif ($event->{type} eq 'lifespan.shutdown') {
+            my $ok = eval { await stop_worker(); 1 };
+            return await $send->({ type => 'lifespan.shutdown.failed', message => "$@" }) unless $ok;
+            warn "[lifespan] Job Runner stopped\n";
+            return await $send->({ type => 'lifespan.shutdown.complete' });
         }
     }
 }

@@ -92,8 +92,6 @@ my %JOB_TYPES = (
 #
 
 sub get_job_types {
-    my () = @_;
-
     return [
         map {
             {
@@ -204,9 +202,7 @@ async sub _execute_countdown {
 
     while ($remaining > 0) {
         # Check for cancellation
-        if ($cancel_check->()) {
-            die "Job cancelled";
-        }
+        die "Job cancelled" if $cancel_check->();
 
         # Calculate progress
         my $elapsed = $seconds - $remaining;
@@ -216,7 +212,7 @@ async sub _execute_countdown {
         $progress_cb->($percent, $message);
 
         # Wait 1 second
-        await _delay(1);
+        await Future::IO->sleep(1);
 
         $remaining--;
     }
@@ -240,9 +236,7 @@ async sub _execute_prime {
 
     for my $n (2 .. $limit) {
         # Check for cancellation periodically
-        if ($cancel_check->()) {
-            die "Job cancelled";
-        }
+        die "Job cancelled" if $cancel_check->();
 
         # Check if prime
         my $is_prime = 1;
@@ -263,7 +257,7 @@ async sub _execute_prime {
             $last_update = $percent;
 
             # Yield to event loop periodically
-            await _delay(0.01) if $percent % 20 == 0;
+            await Future::IO->sleep(0.01) if $percent % 20 == 0;
         }
     }
 
@@ -284,9 +278,7 @@ async sub _execute_fibonacci {
     my @fib = (0, 1);
 
     for my $i (2 .. $count - 1) {
-        if ($cancel_check->()) {
-            die "Job cancelled";
-        }
+        die "Job cancelled" if $cancel_check->();
 
         push @fib, $fib[-1] + $fib[-2];
 
@@ -294,7 +286,7 @@ async sub _execute_fibonacci {
         $progress_cb->($percent, "Calculated F($i) = $fib[-1]");
 
         # Small delay to make progress visible
-        await _delay(0.1);
+        await Future::IO->sleep(0.1);
     }
 
     $progress_cb->(100, 'Complete!');
@@ -314,15 +306,13 @@ async sub _execute_echo {
     my $delay = $job->{params}{delay} // 3;
 
     for my $i (1 .. $delay) {
-        if ($cancel_check->()) {
-            die "Job cancelled";
-        }
+        die "Job cancelled" if $cancel_check->();
 
         my $remaining = $delay - $i + 1;
         my $percent = int((($i - 1) / $delay) * 100);
         $progress_cb->($percent, "Echoing in $remaining second" . ($remaining == 1 ? '' : 's') . "...");
 
-        await _delay(1);
+        await Future::IO->sleep(1);
     }
 
     $progress_cb->(100, 'Complete!');
@@ -334,18 +324,6 @@ async sub _execute_echo {
     };
 }
 
-#
-# Utility Functions
-#
-
-sub _delay {
-    my ($seconds) = @_;
-
-    # Names no event loop: Future::IO dispatches to whichever implementation
-    # the server bound at startup, so this job runs unchanged under any
-    # conforming PAGI server.
-    return Future::IO->sleep($seconds);
-}
 1;
 
 __END__

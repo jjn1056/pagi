@@ -2,26 +2,17 @@
 
 A real-time job queue dashboard demonstrating PAGI's async capabilities with HTTP, SSE, and WebSocket protocols working together.
 
-> **This example names no event loop.** The background worker tick, the
-> WebSocket keepalive ping and the per-job delays all pace themselves with
-> `Future::IO->sleep`, which dispatches to whichever implementation the server
-> bound at startup. Nothing here constructs an `IO::Async::Loop` or holds a
-> timer object, so the same application runs unchanged under any conforming
-> PAGI server.
->
-> The pattern is worth copying: where you would reach for a loop timer, an
-> `async sub` that sleeps and re-checks its own flag does the same job without
-> binding the application to one implementation.
->
->     $worker_tick = (async sub {
->         while ($is_running) {
->             _check_queue();
->             await Future::IO->sleep(0.1);
->         }
->     })->();
->
-> Stopping is a flag plus a `cancel`, so shutdown does not wait out the
-> interval.
+The worker uses `Future::IO->sleep` for its polling interval and job
+delays. On shutdown it stops polling and waits for active jobs within the
+server’s shutdown deadline. Queued jobs live only in this process.
+
+A WebSocket asks the server to send a ping every 25 seconds with
+`websocket.keepalive`. The browser handles the pong.
+
+The SSE handler waits for job updates and sends each one in order. Closing
+the progress view wakes that subscriber and leaves the job running. The
+WebSocket can receive a command while queue updates are going out, so it
+keeps pending sends until they finish, including any work in middleware.
 
 ## Running
 

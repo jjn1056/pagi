@@ -5,8 +5,7 @@ use warnings;
 
 use Future::AsyncAwait;
 use JSON::MaybeXS;
-use Future::IO;
-use Scalar::Util qw(weaken);
+use Future;
 
 use JobRunner::Queue qw(
     create_job get_job get_all_jobs cancel_job clear_completed_jobs
@@ -15,82 +14,50 @@ use JobRunner::Queue qw(
 use JobRunner::Jobs qw(get_job_types validate_job_params);
 use JobRunner::Worker qw(get_worker_stats);
 
-my $JSON = JSON::MaybeXS->new->utf8->canonical->allow_nonref;
+my $JSON = JSON::MaybeXS->new->canonical;
+my $serial;
 
 sub handler {
-    return async sub  {
+    return async sub {
         my ($scope, $receive, $send) = @_;
-        # Wait for connection event
-        my $event = await $receive->();
-        return unless $event->{type} eq 'websocket.connect';
-
-        # Accept connection
+        my $conn = $scope->{'pagi.connection'};
+        my $first = await $receive->();
+        return unless $first->{type} eq 'websocket.connect';
         await $send->({ type => 'websocket.accept' });
+        await $send->({ type => 'websocket.keepalive', interval => 25 });
 
-        # Generate subscriber ID
-        my $sub_id = "ws-$$-" . time() . "-" . int(rand(10000));
+        # Queue notifications can arrive during a receive. Keep each send
+        # until middleware finishes with it, even when the browser leaves.
+        my $id = ++$serial;
+        my (%pending, $sequence, $failure);
+        add_queue_subscriber($id, sub {
+            return unless $conn->is_connected;
+            my $key = ++$sequence;
+            my $sent = $pending{$key} = _send_json($send, $_[0]);
+            $sent->on_ready(sub {
+                my ($result) = @_;
+                delete $pending{$key};
+                return unless $result->is_failed;
+                $failure //= scalar $result->failure;
+                $conn->abort('queue update failed') if $conn->is_connected;
+            });
+        });
 
-        # Create send callback for queue events
-        my $connected = 1;
-        my $weak_send = $send;
-        weaken($weak_send);
-
-        my $queue_event_cb = sub  {
-        my ($event_data) = @_;
-            return unless $connected && $weak_send;
-            eval {
-                $weak_send->({
-                    type => 'websocket.send',
-                    text => $JSON->encode($event_data),
-                });
-            };
-        };
-
-        # Subscribe to queue events
-        add_queue_subscriber($sub_id, $queue_event_cb);
-
-        # Send initial state
-        await _send_full_state($send);
-
-        # Keepalive ping. A self-rescheduling sleep rather than an
-        # event-loop timer object, so this names no loop and runs under any
-        # conforming PAGI server.
-        my $ping_loop = (async sub {
-            while ($connected) {
-                await Future::IO->sleep(25);
-                last unless $connected && $weak_send;
-                eval {
-                    $weak_send->({
-                        type => 'websocket.send',
-                        text => $JSON->encode({ type => 'ping', ts => time() }),
-                    });
-                };
-            }
-        })->();
-
-        # Message loop
-        eval {
-            while (1) {
+        my $ok = eval {
+            await _send_full_state($send);
+            while ($conn->is_connected) {
                 my $event = await $receive->();
-
-                if ($event->{type} eq 'websocket.receive') {
-                    if (defined $event->{text}) {
-                        await _handle_message($event->{text}, $send);
-                    }
-                }
-                elsif ($event->{type} eq 'websocket.disconnect') {
-                    last;
-                }
+                last if $event->{type} eq 'websocket.disconnect' || !$conn->is_connected;
+                await _handle_message($event->{text}, $send) if defined $event->{text};
             }
+            1;
         };
         my $error = $@;
-
-        # Cleanup
-        $connected = 0;
-        $ping_loop->cancel unless $ping_loop->is_ready;
-        remove_queue_subscriber($sub_id);
-
-        die $error if $error && $error !~ /disconnect|closed/i;
+        remove_queue_subscriber($id);
+        await Future->wait_all(values %pending) if %pending;
+        warn $failure if !$ok && defined $failure;
+        die $error unless $ok;
+        die $failure if defined $failure;
     };
 }
 
@@ -119,9 +86,6 @@ async sub _handle_message {
     }
     elsif ($type eq 'ping') {
         await _send_json($send, { type => 'pong', ts => $msg->{ts} });
-    }
-    elsif ($type eq 'pong') {
-        # Response to our ping - nothing to do
     }
 }
 
@@ -249,7 +213,6 @@ Provides real-time queue updates and admin commands via WebSocket.
 - **job_failed** - Job failed
 - **job_cancelled** - Job was cancelled
 - **jobs_cleared** - Completed jobs cleared
-- **ping** - Server heartbeat
 
 ## Client -> Server Messages
 
@@ -258,4 +221,4 @@ Provides real-time queue updates and admin commands via WebSocket.
 - **clear_completed** - Clear completed jobs
 - **get_state** - Request full state
 - **get_job_types** - Request job types
-- **ping/pong** - Heartbeat
+- **ping** - Optional application ping, answered with a pong
