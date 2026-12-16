@@ -2,10 +2,10 @@
 
 Shows how to:
 - Start streaming immediately without reading the request body.
-- Send multiple `http.response.body` chunks with `more => 1`.
+- Use `$more` to pause between chunks and mark the final chunk with `more => 0`.
 - Emit `http.response.trailers` when `trailers => 1` was advertised.
-- Check the connection after each one-second pause and again after the
-  final body before sending trailers.
+- Check the connection before and after each chunk and log early departures
+  with `on_disconnect`.
 
 ## Quick Start
 
@@ -26,10 +26,10 @@ curl -N http://localhost:5000/
 # => Chunk 2
 # => Chunk 3
 
-# Test disconnect handling - press Ctrl+C during streaming
+# Press Ctrl+C after the first chunk, during the one-second pause.
 curl -N http://localhost:5000/
-# (press Ctrl+C: the server logs "Client left early: client_closed"
-#  and sends no end of body or trailer)
+# The app logs "Client left early: client_closed", lets the pause finish
+# and skips the remaining chunks and trailers.
 ```
 
 ## Spec References

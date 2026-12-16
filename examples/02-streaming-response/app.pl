@@ -16,7 +16,9 @@ async sub app {
 
     die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'http';
     my $conn = $scope->{'pagi.connection'};
-    return unless $conn->is_connected;
+    $conn->on_disconnect(sub {
+        warn "Client left early: $_[0]\n";
+    });
 
     # Start the response with chunked encoding and trailers
     await $send->({
@@ -28,25 +30,19 @@ async sub app {
 
     my $chunks = 3;
     for my $n (1 .. $chunks) {
-        last unless $conn->is_connected;
+        return unless $conn->is_connected;
 
+        my $more = $n < $chunks ? 1 : 0;
         await $send->({
             type => 'http.response.body',
             body => "Chunk $n\n",
-            more => 1,
+            more => $more,
         });
 
-        await Future::IO->sleep(1) if $n < $chunks && $conn->is_connected;
+        return unless $conn->is_connected;
+        await Future::IO->sleep(1) if $more;
     }
 
-    # The end of the response, and its trailer, say the body is complete, so
-    # they go only to a client that is still there.
-    unless ($conn->is_connected) {
-        warn "Client left early: " . ($conn->disconnect_reason // 'unknown') . "\n";
-        return;
-    }
-    await $send->({ type => 'http.response.body', body => '', more => 0 });
-    return unless $conn->is_connected;
     await $send->({
         type    => 'http.response.trailers',
         headers => [ [ 'x-stream-complete', '1' ] ],

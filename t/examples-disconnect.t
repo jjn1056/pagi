@@ -19,10 +19,12 @@ alarm 20;
     sub end {
         my ($self, $reason) = @_;
         $self->{gone} = $reason || 'client_closed';
-        $_->() for values %{$self->{hooks}};
+        $_->($self->{gone}, $self->{detail}) for values %{$self->{hooks}};
         $self->{end}->done($self->{gone}) if $self->{end};
     }
     sub end_future { $_[0]{end} ||= Future->new }
+    # This fixture only simulates abnormal endings.
+    sub on_disconnect { shift->on_end(@_) }
     sub on_end {
         my ($self, $cb) = @_;
         my $id = ++$self->{serial};
@@ -104,17 +106,24 @@ subtest '02 owns a wrapped data send and rechecks before trailers' => sub {
     $gate->fail("audit failed\n");
     is scalar $app->failure, "audit failed\n";
     is types(), [qw(http.response.start http.response.body)];
-    $app = run_app('02', 5);
+    $app = run_app('02', 4);
     tick(); tick();
+    is $events[-1]{body}, "Chunk 3\n";
+    is $events[-1]{more}, 0, 'the last data chunk ends the body';
     $conn->end;
+    is \@warnings, ["Client left early: client_closed\n"], 'logs even while the send is pending';
     $gate->done;
     ok $app->is_done;
-    is scalar @events, 5, 'no trailers';
-    like $warnings[0], qr/Client left early/ if @warnings;
+    is scalar @events, 4, 'no trailers';
+
     $app = run_app('02');
     tick(); tick();
     ok $app->is_done;
+    is scalar @timers, 2, 'pause only between chunks';
+    is [map { $_->{more} } grep { $_->{type} eq 'http.response.body' } @events],
+        [1, 1, 0], 'no extra empty body';
     is $events[-1]{type}, 'http.response.trailers';
+    is \@warnings, [], 'clean completion is quiet';
 };
 
 subtest '04 echoes bytes and empty text, bye sends one Close' => sub {

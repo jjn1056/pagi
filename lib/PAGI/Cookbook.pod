@@ -139,11 +139,14 @@ C<$receive>. The server handles any unread bytes.
 
 I<Example: F<examples/02-streaming-response>>
 
-To stream, send several C<http.response.body> events with C<< more => 1 >> and a
-final one with C<< more => 0 >>. Declaring C<< trailers => 1 >> on the start
-event lets you finish with an C<http.response.trailers> event. The application
-awaits every send, including middleware work. Check
-the connection again before each part of the ending.
+When you know how many chunks you have, set C<< more => 0 >> on the
+last chunk. Use the same flag to pause only between chunks. Declaring
+C<< trailers => 1 >> on the start event lets you finish with an
+C<http.response.trailers> event.
+
+Await every send, including middleware work. Check the connection before
+sending a chunk and again when the send finishes, before starting the
+next pause or sending trailers. C<on_disconnect> takes care of logging.
 
     use v5.24;
     use warnings;
@@ -154,6 +157,9 @@ the connection again before each part of the ending.
         my ($scope, $receive, $send) = @_;
         die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'http';
         my $conn = $scope->{'pagi.connection'};
+        $conn->on_disconnect(sub {
+            warn "Client left early: $_[0]\n";
+        });
 
         await $send->({
             type     => 'http.response.start',
@@ -164,19 +170,19 @@ the connection again before each part of the ending.
 
         my $chunks = 3;
         for my $n (1 .. $chunks) {
-            last unless $conn->is_connected;
+            return unless $conn->is_connected;
 
+            my $more = $n < $chunks ? 1 : 0;
             await $send->({
                 type => 'http.response.body',
                 body => "Chunk $n\n",
-                more => 1,
+                more => $more,
             });
 
-            await Future::IO->sleep(1) if $n < $chunks && $conn->is_connected;
+            return unless $conn->is_connected;
+            await Future::IO->sleep(1) if $more;
         }
-        return unless $conn->is_connected;
-        await $send->({ type => 'http.response.body', body => '', more => 0 });
-        return unless $conn->is_connected;
+
         await $send->({
             type    => 'http.response.trailers',
             headers => [ [ 'x-stream-complete', '1' ] ],
