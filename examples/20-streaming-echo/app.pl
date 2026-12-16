@@ -15,11 +15,10 @@ async sub app {
         headers => [ [ 'content-type', 'text/plain' ] ],
     });
 
+    return unless $conn->is_connected;
     my ($total, $count, $buffer) = (0, 0, '');
 
-    return unless $conn->is_connected;
-
-    # Raw Future bookkeeping. Select readiness and consume each result once.
+    # Select on a signal so we still own the receive if a send fails.
     my ($input, $tick);
     my $read = sub {
         $input = $receive->();
@@ -40,9 +39,9 @@ async sub app {
 
             # EOF takes precedence if a timer is ready in the same batch.
             if ($ready{input}) {
-                my $ready = $input;
+                my $received = $input;
                 undef $input;
-                my $event = $ready->get;
+                my $event = $received->get;
                 return 0 if $event->{type} eq 'http.disconnect';
                 $buffer .= $event->{body} // '';
                 while ($conn->is_connected && $buffer =~ s/\A\s*(-?\d+)\s*\n//) {
@@ -51,7 +50,8 @@ async sub app {
                     ++$count;
                     await $send->({ type => 'http.response.body', body => "got $number, total $total\n", more => 1 });
                 }
-                last unless $event->{more} && $conn->is_connected;
+                return 1 unless $event->{more};
+                last unless $conn->is_connected;
                 $selector->add(data => 'input', f => $read->());
             }
 
@@ -62,7 +62,7 @@ async sub app {
                 $selector->add(data => 'tick', f => $tick = Future::IO->sleep(1));
             }
         }
-        return 1;
+        return 0;
     })->();
 
     # The timer is private. A receive wrapper may still owe work.
@@ -70,7 +70,8 @@ async sub app {
         $tick->cancel if $tick && !$tick->is_ready;
         $input->cancel if $input && !$input->is_ready;
     });
-    my $ok = eval { await $loop; 1 };
+    my $eof;
+    my $ok = eval { $eof = await $loop; 1 };
     my $error = $@;
     $tick->cancel if $tick && !$tick->is_ready;
     if ($input) {
@@ -84,8 +85,8 @@ async sub app {
         }
     }
     die $error unless $ok;
-    return unless $conn->is_connected;
-    await $send->({ type => 'http.response.body', body => "done: $count numbers, total $total\n", more => 0 }) if $loop->get;
+    return unless $eof && $conn->is_connected;
+    await $send->({ type => 'http.response.body', body => "done: $count numbers, total $total\n", more => 0 });
 }
 
 \&app;

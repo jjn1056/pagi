@@ -21,7 +21,7 @@ async sub app {
     my ($scope, $receive, $send) = @_;
     die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'sse';
     my $conn = $scope->{'pagi.connection'};
-    my %q    = query($scope);
+    my %q = query($scope);
 
     await $send->({ type => 'sse.start', status => 200 });
 
@@ -30,48 +30,57 @@ async sub app {
         ? Future::IO->sleep($q{deadline})->on_done(sub { $conn->abort("gave up after $q{deadline}s") })
         : undef;
 
-    # A tick can be minutes away. Wake this handler by cancelling only its
-    # private timer. Leave an in-flight send (including middleware) alone.
+    my $feed = send_ticks($conn, $send, \%q);
+    $feed->on_ready(sub { $deadline->cancel unless $deadline->is_ready }) if $deadline;
+    await $feed;
+}
+
+async sub send_ticks {
+    my ($conn, $send, $q) = @_;
+
+    # Only the private timer can be abandoned. Always await an in-flight send.
     my $wait;
     $conn->on_end(sub { $wait->cancel if $wait && !$wait->is_ready });
-    my $ticks = 0;
 
-    my $ok = eval {
-        my $source_failed;
-        while ($conn->is_connected && (!$q{n} || $ticks < $q{n})) {
-            $wait = Future::IO->sleep($q{every} // 0.5);
-            my $tick = eval {
-                await $wait;
-                my $next = $ticks + 1;
-                die "feed source failed at tick $next\n" if $q{fail} && $next == $q{fail};
-                $next;
-            };
-            last if $wait->is_cancelled && !$conn->is_connected;
-            if ($@) {
-                warn "feed failed after $ticks ticks: $@";
-                $source_failed = 1;
-                await $send->({ type => 'sse.send', event => 'error', data => 'feed unavailable' })
-                    if $conn->is_connected;
-                last;
-            }
-            last unless $conn->is_connected;
-            $ticks = $tick;
-            await $send->({ type => 'sse.send', event => 'tick',
-                            data => $q{size} ? 'x' x $q{size} : $ticks });
+    my $ticks = 0;
+    my $source_failed;
+    while ($conn->is_connected && (!$q->{n} || $ticks < $q->{n})) {
+        $wait = Future::IO->sleep($q->{every} // 0.5);
+        my $next = $ticks + 1;
+        my $ok = eval {
+            await $wait;
+            die "feed source failed at tick $next\n" if $q->{fail} && $next == $q->{fail};
+            1;
+        };
+        my $error = $@;
+        last if $wait->is_cancelled && !$conn->is_connected;
+        unless ($ok) {
+            warn "feed failed after $ticks ticks: $error";
+            $source_failed = 1;
+            await $send->({ type => 'sse.send', event => 'error', data => 'feed unavailable' })
+                if $conn->is_connected;
+            last;
         }
-        if ($conn->is_connected) {
-            await $send->({ type => 'sse.close' });
-            warn "feed completed: $ticks ticks\n" unless $source_failed;
-        } else {
-            my $why = $conn->disconnect_reason;
-            $why .= " ($_)" for grep { defined } $conn->disconnect_detail;
-            warn "feed ended after $ticks ticks: $why\n";
-        }
-        1;
-    };
-    my $error = $@;
-    $deadline->cancel if $deadline && !$deadline->is_ready;
-    die $error unless $ok;
+
+        last unless $conn->is_connected;
+        $ticks = $next;
+        await $send->({
+            type  => 'sse.send',
+            event => 'tick',
+            data  => $q->{size} ? 'x' x $q->{size} : $ticks,
+        });
+    }
+
+    if ($conn->is_connected) {
+        await $send->({ type => 'sse.close' });
+        warn "feed completed: $ticks ticks\n" unless $source_failed;
+    }
+    else {
+        my $why = $conn->disconnect_reason;
+        my $detail = $conn->disconnect_detail;
+        $why .= " ($detail)" if defined $detail;
+        warn "feed ended after $ticks ticks: $why\n";
+    }
 }
 
 \&app;

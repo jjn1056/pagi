@@ -446,7 +446,7 @@ the next tick without calling C<$receive>.
         }
     }
 
-Disconnect cancels this subscriber's wait. The worker continues to
+Disconnect wakes this subscriber with C<undef>. The worker continues to
 publish ticks for the other clients.
 
 In F<examples/17-event-middleware> the middleware owns the ticker. This
@@ -461,10 +461,10 @@ handler can read ticks and protocol events from the same C<$receive>.
     use Future::AsyncAwait;
 
     async sub forward_ticks {
-        my ($receive, $send) = @_;
-        while (1) {
+        my ($conn, $receive, $send) = @_;
+        while ($conn->is_connected) {
             my $event = await $receive->();
-            last if $event->{type} eq 'http.disconnect';
+            last if $event->{type} eq 'http.disconnect' || !$conn->is_connected;
             next unless $event->{type} eq 'tick';
             await $send->({
                 type => 'http.response.body',

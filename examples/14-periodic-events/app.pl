@@ -5,31 +5,8 @@ use Future::IO;
 use Future::Selector;
 use JSON::PP ();
 
-# A periodic background event source, rooted in the lifespan scope, plus the
-# rendezvous that lets request handlers (/next, /stream) wait for its ticks.
-#
-# An event-driven app is a TREE of futures. Long-lived background work belongs
-# on a branch of that tree -- here, a Future::Selector held in the lifespan
-# handler's frame, which the server keeps alive for the whole life of the app.
-# Nothing is held in a file-scoped variable, so nothing is silently dropped, and
-# because the selector propagates failures, a crashing source surfaces (the
-# server logs it) instead of vanishing.
-#
-# Anti-pattern, for contrast: starting the source at file scope and pinning it in
-# an `our` (or a bare `my`, which is worse -- it is garbage-collected the moment
-# the app file finishes loading and dies with a cryptic "lost its returning
-# future" warning). That is a future with no parent in the tree. Give it a parent
-# instead: the lifespan scope.
-
-# The rendezvous: a tiny event hub the source publishes to and requests wait on.
-#
-# This is the RIGHT shape for sharing mutable data through $scope->{state}. Each
-# request scope receives a *shallow copy* of the lifespan state: the top-level
-# keys are private to that scope, but the values (object references) are shared.
-# So we store ONE hub object in the lifespan and let every request reach it
-# through that shared reference -- nobody ever *replaces* a top-level state key
-# (which would only change one scope's copy and silently desync the rest). The
-# hub owns its waiter list and only ever mutates it in place.
+# The lifespan handler owns both timers. Each request gets a shallow copy
+# of the state and a reference to the same hub. A viewer owns just its wait.
 package TickHub {
     sub new { bless { count => 0, beats => 0, waiters => {} }, shift }
 
@@ -69,10 +46,7 @@ package TickHub {
 async sub handle_lifespan {
     my ($scope, $receive, $send) = @_;
 
-    # Store the hub ONCE. Every request scope sees this same object through the
-    # shallow copy of state (see TickHub above).
-    my $state = $scope->{state} //= {};
-    my $hub   = $state->{ticks} = TickHub->new;
+    my $hub = $scope->{state}{ticks} = TickHub->new;
 
     # Wait for startup, then announce we are ready.
     while (1) {
@@ -124,12 +98,9 @@ async sub handle_http {
     my $conn = $scope->{'pagi.connection'};
     return unless $conn->is_connected;
     my $hub = $scope->{state}{ticks};
+    my $path = $scope->{path};
 
-    if (($scope->{path} // '/') eq '/stream') {
-        # A long-running stream driven by events OUTSIDE this handler: each tick
-        # the background source publishes, this loop relays it -- one NDJSON line
-        # per tick -- until the client disconnects. The handler produces nothing
-        # of its own.
+    if ($path eq '/stream') {
         await $send->({
             type    => 'http.response.start',
             status  => 200,
@@ -149,24 +120,20 @@ async sub handle_http {
         return;
     }
 
-    if (($scope->{path} // '/') eq '/next') {
-        # "Listen" for the next tick. Non-blocking -- other requests are served
-        # while this one waits.
+    my $data;
+    if ($path eq '/next') {
         my $tick = await $hub->next_tick($conn);
-        await reply($conn, $send, 200, { tick => $tick }) if $conn->is_connected;
+        return unless $conn->is_connected;
+        $data = { tick => $tick };
     }
     else {
-        await reply($conn, $send, 200,
-            { count => $hub->count, beats => $hub->beats,
-              hint => 'GET /next to wait for the next tick' });
+        $data = { count => $hub->count, beats => $hub->beats,
+                  hint => 'GET /next to wait for the next tick' };
     }
-}
 
-async sub reply {
-    my ($conn, $send, $status, $data) = @_;
     await $send->({
         type    => 'http.response.start',
-        status  => $status,
+        status  => 200,
         headers => [ ['content-type', 'application/json'] ],
     });
     return unless $conn->is_connected;

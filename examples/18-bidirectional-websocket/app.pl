@@ -15,7 +15,7 @@ async sub app {
 
     return unless $conn->is_connected;
 
-    # Raw Future bookkeeping. Select readiness and consume each result once.
+    # Select on a signal so we still own the receive if a send fails.
     my ($input, $tick);
     my $read = sub {
         $input = $receive->();
@@ -35,9 +35,9 @@ async sub app {
             last unless $conn->is_connected;
 
             if ($ready{input}) {
-                my $ready = $input;
+                my $received = $input;
                 undef $input;
-                my $frame = $ready->get;
+                my $frame = $received->get;
                 return if $frame->{type} eq 'websocket.disconnect';
                 if (defined $frame->{text}) {
                     return 1 if $frame->{text} eq 'bye';
@@ -62,7 +62,8 @@ async sub app {
         $tick->cancel if $tick && !$tick->is_ready;
         $input->cancel if $input && !$input->is_ready;
     });
-    my $ok = eval { await $loop; 1 };
+    my $close;
+    my $ok = eval { $close = await $loop; 1 };
     my $error = $@;
     $tick->cancel if $tick && !$tick->is_ready;
     if ($input) {
@@ -76,8 +77,8 @@ async sub app {
         }
     }
     die $error unless $ok;
-    return unless $conn->is_connected;
-    await $send->({ type => 'websocket.close', code => 1000 }) if $loop->get;
+    return unless $close && $conn->is_connected;
+    await $send->({ type => 'websocket.close', code => 1000 });
 }
 
 \&app;

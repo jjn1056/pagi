@@ -8,12 +8,20 @@ use Future::Selector;
 # can handle them like protocol events. Example 14 subscribes in the app.
 package EventHub {
     sub new       { bless { count => 0, waiters => [] }, shift }
-    sub next_tick { push @{ $_[0]{waiters} }, my $f = Future->new; return $f }
+    sub next_tick {
+        my ($self) = @_;
+        my $tick = Future->new;
+        push @{ $self->{waiters} }, $tick;
+        return $tick;
+    }
+
     sub publish {
         my ($self) = @_;
-        ++$self->{count};
-        my @waiting = splice @{ $self->{waiters} };
-        $_->done($self->{count}) for grep { !$_->is_ready } @waiting;
+        my $count = ++$self->{count};
+        # Waking a reader can immediately subscribe it to the next tick.
+        for my $tick (splice @{ $self->{waiters} }) {
+            $tick->done($count) unless $tick->is_ready;
+        }
     }
 }
 
@@ -95,18 +103,14 @@ my $app = async sub {
     my $conn = $scope->{'pagi.connection'};
     while ($conn->is_connected) {
         my $event = await $receive->();
-        last unless $conn->is_connected;
-        if ($event->{type} eq 'tick') {
-            await $send->({
-                type => 'http.response.body',
-                body => qq({"tick":$event->{count}}\n),
-                more => 1,
-            });
-        }
-        elsif ($event->{type} eq 'http.disconnect') {
-            last;   # client went away -- stop the stream
-        }
-        # http.request (the request body) is ignored in this demo.
+        last if $event->{type} eq 'http.disconnect' || !$conn->is_connected;
+        next unless $event->{type} eq 'tick';
+
+        await $send->({
+            type => 'http.response.body',
+            body => qq({"tick":$event->{count}}\n),
+            more => 1,
+        });
     }
 };
 
