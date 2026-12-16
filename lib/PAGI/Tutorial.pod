@@ -835,7 +835,8 @@ Let's build a complete HTTP request handler that reads the request body and echo
       my $body = '';
       while (1) {
           my $event = await $receive->();
-          $body .= $event->{body} if defined $event->{body};
+          return if $event->{type} eq 'http.disconnect';
+          $body .= $event->{body} // '';
           last unless $event->{more};  # Stop when no more chunks
       }
 
@@ -899,39 +900,19 @@ WebSocket enables bidirectional real-time communication. Here's a simple echo se
       # Only handle WebSocket connections
       die "Expected websocket scope" unless $scope->{type} eq 'websocket';
 
-      # Accept the WebSocket connection
-      await $send->({
-          type => 'websocket.accept',
-          # Optional: specify a subprotocol from $scope->{subprotocols}
-          # subprotocol => 'chat',
-      });
+      my $first = await $receive->();
+      return unless $first->{type} eq 'websocket.connect';
+      await $send->({ type => 'websocket.accept' });
 
-      # Echo loop: receive messages and send them back
-      # NOTE: This loop does NOT block! The 'await' yields to the event
-      # loop while waiting, allowing other connections to be processed.
       while (1) {
-          my $event = await $receive->();
+          my $frame = await $receive->();
+          last if $frame->{type} eq 'websocket.disconnect';
+          next unless $frame->{type} eq 'websocket.receive';
 
-          # Handle disconnection
-          if ($event->{type} eq 'websocket.disconnect') {
-              warn "Client disconnected: code=$event->{code}, reason=$event->{reason}\n";
-              last;
-          }
-
-          # Echo text messages
-          if (defined $event->{text}) {
-              await $send->({
-                  type => 'websocket.send',
-                  text => "Echo: $event->{text}",
-              });
-          }
-          # Echo binary messages
-          elsif (defined $event->{bytes}) {
-              await $send->({
-                  type => 'websocket.send',
-                  bytes => $event->{bytes},
-              });
-          }
+          my %payload = defined $frame->{text}
+              ? (text => "Echo: $frame->{text}")
+              : (bytes => $frame->{bytes});
+          await $send->({ type => 'websocket.send', %payload });
       }
   }
 
@@ -950,7 +931,7 @@ Key points:
 
 =over 4
 
-=item * Must send C<websocket.accept> before sending any messages
+=item * Wait for C<websocket.connect> before accepting. If the first event is C<websocket.disconnect>, return.
 
 =item * Check C<type eq 'websocket.disconnect'> to detect when the client closes the connection
 
@@ -958,7 +939,7 @@ Key points:
 
 =item * Messages can be text (C<text>) or binary (C<bytes>)
 
-=item * The receive loop blocks waiting for the next message
+=item * Awaiting the next message leaves the event loop free to serve other clients.
 
 =back
 
@@ -982,28 +963,16 @@ Server-Sent Events allow the server to push updates to clients over HTTP. Here's
       # Only handle SSE connections
       die "Expected sse scope" unless $scope->{type} eq 'sse';
 
-      # Start the SSE response
+      my $conn = $scope->{'pagi.connection'};
       await $send->({
           type => 'sse.start',
           status => 200,
-          headers => [
-              ['cache-control', 'no-cache'],
-              ['x-custom-header', 'example'],
-          ],
+          headers => [['cache-control', 'no-cache']],
       });
 
-      # Send the current time every second (loop-agnostic!)
-      while (1) {
-          await $send->({
-              type => 'sse.send',
-              data => scalar(localtime()),
-              # Optional fields:
-              # event => 'clock',     # Event type
-              # id => '123',          # Event ID
-              # retry => 5000,        # Retry interval in ms
-          });
-
-          # Wait 1 second before next event
+      while ($conn->is_connected) {
+          await $send->({ type => 'sse.send', data => scalar localtime });
+          last unless $conn->is_connected;
           await Future::IO->sleep(1);
       }
   }
@@ -1013,10 +982,10 @@ Server-Sent Events allow the server to push updates to clients over HTTP. Here's
 Test it:
 
   # Terminal 1: Start server
-  pagi-server clock.pl --port 5000
+  pagi-server --app clock.pl --port 5000
 
-  # Terminal 2: Connect with curl
-  curl http://localhost:5000/
+  # Terminal 2
+  curl -N -H 'Accept: text/event-stream' http://localhost:5000/
 
   # Output (streaming):
   # data: Mon Dec 23 10:30:00 2025
@@ -1045,7 +1014,7 @@ Key points:
 
 =item * End a finite stream with C<sse.close>; returning without it is an incomplete response
 
-=item * Connection stays open for streaming
+=item * If the client leaves during the one-second pause, the loop exits when the pause finishes.
 
 =item * SSE is unidirectional (server to client only)
 
@@ -1065,40 +1034,33 @@ You can stream HTTP response bodies by sending multiple C<http.response.body> ev
 
       die "Expected http scope" unless $scope->{type} eq 'http';
 
-      # Start response with chunked encoding
+      my $conn = $scope->{'pagi.connection'};
       await $send->({
           type => 'http.response.start',
           status => 200,
-          headers => [
-              ['content-type', 'text/plain'],
-              ['transfer-encoding', 'chunked'],
-          ],
+          headers => [['content-type', 'text/plain']],
       });
 
-      # Send chunks over time
-      for my $i (1..5) {
+      my $lines = 6;
+      for my $n (1 .. $lines) {
+          return unless $conn->is_connected;
+          my $more = $n < $lines ? 1 : 0;
           await $send->({
               type => 'http.response.body',
-              body => "Chunk $i\n",
-              more => 1,  # More chunks coming
+              body => $more ? "Chunk $n\n" : "Done!\n",
+              more => $more,
           });
 
-          # Wait 1 second between chunks (loop-agnostic!)
-          await Future::IO->sleep(1);
+          return unless $conn->is_connected;
+          await Future::IO->sleep(1) if $more;
       }
-
-      # Send final chunk (more => 0 is the default, so can be omitted)
-      await $send->({
-          type => 'http.response.body',
-          body => "Done!\n",
-      });
   }
 
   \&app;
 
 Test it:
 
-  curl http://localhost:5000/
+  curl -N http://localhost:5000/
 
   # Output (appears gradually):
   # Chunk 1
@@ -1112,11 +1074,11 @@ Key points:
 
 =over 4
 
-=item * Use C<transfer-encoding: chunked> or omit C<content-length>
+=item * Omit C<content-length> when the size is unknown. The server handles transfer encoding.
 
 =item * Set C<more =E<gt> 1> on all chunks except the last
 
-=item * Omit C<more> on the final chunk (defaults to 0)
+=item * Set C<more> to 0 on the last chunk or let it default to 0.
 
 =item * Useful for large files, real-time data, or progressive rendering
 

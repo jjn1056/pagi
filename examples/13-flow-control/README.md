@@ -50,8 +50,8 @@ checks the connection before using it.
 
 `buffered_amount` reports the bytes queued for the client but not yet on the
 wire. The app skips a send whenever that exceeds half of `high_water_mark`, so it
-never even reaches the point where the server would block the send. The same
-handle also offers `on_high_water` / `on_drain` callbacks for sources you can't
+can skip stale readings early. If the server supplies only `buffered_amount`,
+the app uses 32 KiB. Some transports also offer `on_high_water` / `on_drain` callbacks for sources you can't
 pace by skipping — see the cookbook.
 
 ## Spec References

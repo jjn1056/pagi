@@ -14,8 +14,7 @@ async sub handle_lifespan {
             await $send->({ type => 'lifespan.startup.complete' });
         }
         elsif ($event->{type} eq 'lifespan.shutdown') {
-            await $send->({ type => 'lifespan.shutdown.complete' });
-            last;
+            return await $send->({ type => 'lifespan.shutdown.complete' });
         }
     }
 }

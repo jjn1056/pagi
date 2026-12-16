@@ -121,7 +121,7 @@ one has C<< more >> false:
     my $body = '';
     while (1) {
         my $event = await $receive->();
-        last if $event->{type} ne 'http.request';   # e.g. http.disconnect
+        return if $event->{type} eq 'http.disconnect';
         $body .= $event->{body} // '';
         last unless $event->{more};
     }

@@ -2,6 +2,7 @@
 
 Reads all `http.request` events, concatenates the body, and echoes it back. Demonstrates:
 - Looping over `http.request` events with `more` handling.
+- Returning without an echo if the client leaves partway through the upload.
 - Building a response that reflects information from the request.
 
 ## Quick Start

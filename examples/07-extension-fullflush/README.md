@@ -1,11 +1,9 @@
 # 07 – Extension-Aware Streaming with FullFlush
 
-Demonstrates how to:
-- Check for extension support via `scope->{extensions}{fullflush}`
-- Use `http.fullflush` event during streaming to force immediate TCP buffer flush
-- Only send extension events when the server advertises support
-
-The fullflush extension is useful for real-time streaming scenarios where you want each chunk delivered to the client immediately rather than waiting for TCP buffer fill or Nagle's algorithm.
+The app sends three lines. When the server advertises
+`$scope->{extensions}{fullflush}` it asks the server to flush after each
+of the first two. The last line ends the response with `more => 0`.
+Without the extension the same three lines go out in the same order.
 
 ## Quick Start
 
@@ -18,16 +16,14 @@ pagi-server --app examples/07-extension-fullflush/app.pl --port 5000
 **2. Demo with curl:**
 
 ```bash
-# Watch real-time streaming with immediate flush
 curl -N http://localhost:5000/
-# => Chunk 1 (flushed immediately)
-# => Chunk 2 (flushed immediately)
-# => ...
-
-# Each chunk appears instantly rather than being buffered
+# => Line 1
+# => Line 2
+# => Line 3
 ```
 
-**Note:** The difference from regular streaming is most noticeable with small chunks that would normally be buffered by TCP.
+A flush asks the server to write buffered output. A client or proxy can
+still display several lines together.
 
 ## Spec References
 

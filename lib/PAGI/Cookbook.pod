@@ -114,9 +114,9 @@ C<$receive> until one has C<< more >> false, accumulating as you go:
         my $body = '';
         while (1) {
             my $event = await $receive->();
-            last if $event->{type} ne 'http.request';   # e.g. http.disconnect
+            return if $event->{type} eq 'http.disconnect';
             $body .= $event->{body} // '';
-            last unless $event->{more};                 # more => 0 ends the body
+            last unless $event->{more};
         }
 
         my $message = length $body ? "You sent: $body" : "No body provided";
@@ -131,6 +131,7 @@ C<$receive> until one has C<< more >> false, accumulating as you go:
 
     $app;
 
+A disconnect leaves you with a partial body, so return without echoing it.
 The application decides how to interpret the raw body bytes. If the
 response doesn't depend on the body, you can reply without calling
 C<$receive>. The server handles any unread bytes.
@@ -211,8 +212,9 @@ character count:
         # $scope->{path} is already UTF-8-decoded per the spec. The query string
         # is raw bytes: percent-decode it, then decode UTF-8 yourself.
         my $text = '';
-        if ( ( $scope->{query_string} // '' ) =~ /text=([^&]*)/ ) {
+        if (($scope->{query_string} // '') =~ /(?:^|&)text=([^&]*)/) {
             my $raw = $1;
+            $raw =~ tr/+/ /;
             $raw =~ s/%([0-9A-Fa-f]{2})/chr hex $1/eg;
             $text = decode_utf8($raw);
         }
@@ -315,7 +317,7 @@ delivered it. Cancelling that receive and starting another can lose the
 message.
 
 In F<examples/14-periodic-events> the stream needs only the next tick
-from the worker. A disconnect cancels this handler's wait. The worker
+from the worker. A disconnect wakes only this handler. The worker
 keeps running both timers.
 
     use v5.40;
@@ -388,17 +390,13 @@ there is nothing to accept. Unlike HTTP, one scope spans the whole connection:
 
         while (1) {
             my $frame = await $receive->();
-            if ($frame->{type} eq 'websocket.receive') {
-                if (defined $frame->{text}) {
-                    await $send->({ type => 'websocket.send', text => "echo: $frame->{text}" });
-                }
-                elsif (defined $frame->{bytes}) {
-                    await $send->({ type => 'websocket.send', bytes => $frame->{bytes} });
-                }
-            }
-            elsif ($frame->{type} eq 'websocket.disconnect') {
-                last;
-            }
+            last if $frame->{type} eq 'websocket.disconnect';
+            next unless $frame->{type} eq 'websocket.receive';
+
+            my %payload = defined $frame->{text}
+                ? (text => "echo: $frame->{text}")
+                : (bytes => $frame->{bytes});
+            await $send->({ type => 'websocket.send', %payload });
         }
     };
 
@@ -417,7 +415,8 @@ and return. This example sends a C<401> with a C<WWW-Authenticate> header.
         my ($scope, $receive, $send) = @_;
         die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'websocket';
 
-        await $receive->();   # websocket.connect
+        my $first = await $receive->();
+        return unless $first->{type} eq 'websocket.connect';
 
         if (!authorized($scope)) {                       # your auth check
             await $send->({
@@ -468,9 +467,9 @@ again before sending the event.
         );
 
         for my $msg (@events) {
-            last unless $conn->is_connected;
+            return unless $conn->is_connected;
             await Future::IO->sleep(1);
-            last unless $conn->is_connected;
+            return unless $conn->is_connected;
             await $send->({ type => 'sse.send', %$msg });
         }
         await $send->({ type => 'sse.close' }) if $conn->is_connected;
@@ -629,10 +628,12 @@ fresh, cancellable wait for this client alone.
         my ($scope, $receive, $send) = @_;
         die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'websocket';
 
-        await $receive->();                          # websocket.connect
+        my $first = await $receive->();
+        return unless $first->{type} eq 'websocket.connect';
         await $send->({ type => 'websocket.accept' });
 
-        my $transport = $scope->{'pagi.transport'};  # undef if unsupported
+        my $transport = $scope->{'pagi.transport'};
+        my $has_mark = $transport && $transport->can('high_water_mark');
 
         my $conn = $scope->{'pagi.connection'};
         my $wait;
@@ -644,12 +645,9 @@ fresh, cancellable wait for this client alone.
             die $@ if $@;
             last unless $conn->is_connected && defined $update;
 
-            # Skip this tick if the client is falling behind. Threshold relative
-            # to the server's own ceiling, not a hard-coded byte count.
-            if ($transport) {
-                my $ceiling = $transport->high_water_mark // 65536;
-                next if $transport->buffered_amount > $ceiling / 2;
-            }
+            my $buffered = $transport ? $transport->buffered_amount : 0;
+            my $ceiling = $has_mark ? $transport->high_water_mark : undef;
+            next if $buffered > ($ceiling // 65_536) / 2;
 
             await $send->({ type => 'websocket.send', text => $update });
         }
@@ -659,9 +657,9 @@ fresh, cancellable wait for this client alone.
 
     $app;
 
-C<buffered_amount> is a synchronous, non-blocking read; C<high_water_mark> and
-C<low_water_mark> report the band at which the server engages and releases
-backpressure.
+A transport always provides C<buffered_amount>. If it also provides a
+high watermark, skip updates above half that mark. Otherwise the example
+uses 32 KiB.
 
 =head2 Pausing a producer you do not control
 
@@ -760,11 +758,9 @@ C<< $scope->{state} >>. This complete app handles both scope types:
                     await $send->({ type => 'lifespan.startup.complete' });
                 }
                 elsif ($event->{type} eq 'lifespan.shutdown') {
-                    await $send->({ type => 'lifespan.shutdown.complete' });
-                    last;
+                    return await $send->({ type => 'lifespan.shutdown.complete' });
                 }
             }
-            return;
         }
 
         die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'http';
@@ -806,15 +802,24 @@ shutdown timeout, for each application to return, and sends
 C<lifespan.shutdown> only after that, so cleanup that awaits I/O finishes
 before the process exits.
 
-    elsif ($event->{type} eq 'websocket.disconnect') {
-        # The connection object's standard token, not the event's reason
-        # (which is the peer's own text when the peer closed).
-        my $why = ($conn->disconnect_reason // '') eq 'server_shutdown'
-                ? 'server shutdown' : 'client left';
-        print STDERR "session $id: ended ($why, code $event->{code})\n";
-        await save_session($id, \@messages);    # asynchronous; it finishes
-        return;
+    my $event = await $receive->();
+    return unless $event->{type} eq 'websocket.connect';
+    await $send->({ type => 'websocket.accept' });
+
+    my @messages;
+    while (1) {
+        $event = await $receive->();
+        last if $event->{type} eq 'websocket.disconnect';
+        next unless $event->{type} eq 'websocket.receive';
+        push @messages, $event->{text} // '';
+        await $send->({ type => 'websocket.send', text => "noted: " . scalar(@messages) });
     }
+
+    my $conn = $scope->{'pagi.connection'};
+    my $why = ($conn->disconnect_reason // '') eq 'server_shutdown'
+            ? 'server shutdown' : 'client left';
+    print STDERR "session $id: ended ($why, code $event->{code})\n";
+    await save_session($id, \@messages);
 
 Do per-connection cleanup here, where the connection's state is, and
 process-wide cleanup (closing a database pool) in C<lifespan.shutdown>, which
@@ -849,11 +854,16 @@ immediately:
             headers => [ [ 'content-type', 'text/plain' ] ],
         });
 
-        my @chunks = ( "Line 1\n", "Line 2\n", "Line 3\n" );
-        for my $i (0 .. $#chunks) {
-            my $is_last = ( $i == $#chunks );
-            await $send->({ type => 'http.response.body', body => $chunks[$i], more => $is_last ? 0 : 1 });
-            await $send->({ type => 'http.fullflush' }) if $supports_fullflush && !$is_last;
+        my $lines = 3;
+        for my $n (1 .. $lines) {
+            my $more = $n < $lines ? 1 : 0;
+            await $send->({
+                type => 'http.response.body',
+                body => "Line $n\n",
+                more => $more,
+            });
+
+            await $send->({ type => 'http.fullflush' }) if $more && $supports_fullflush;
         }
     };
 

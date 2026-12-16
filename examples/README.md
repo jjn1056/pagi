@@ -8,7 +8,7 @@ illustrate the protocol itself, and what you can build on it, which is what the
 ## Start here: build a framework on PAGI
 
 **`mini-framework`** -- a complete little web framework (routing, path
-parameters, genuinely non-blocking async dispatch) in about **forty lines** on
+parameters, genuinely non-blocking async dispatch) in about **fifty lines** on
 raw PAGI, plus an application that uses it. It is the single best demonstration
 of why PAGI is a foundation worth building on. If you read one example, read
 this one.
@@ -75,12 +75,12 @@ How you poke an example depends on its protocol:
 4. [04-websocket-echo](04-websocket-echo/README.md) - echo text and bytes, then close once on `bye`
 5. [05-sse-broadcaster](05-sse-broadcaster/README.md) - send three events a second apart and close the stream
 6. `06-lifespan-state` - lifespan protocol with shared state
-7. `07-extension-fullflush` - middleware using the `fullflush` extension
+7. `07-extension-fullflush` - use `http.fullflush` between lines when the server supports it
 8. `08-tls-introspection` - prints TLS metadata when present
 9. `11-job-runner` - background job processing with `Future::IO` timers
 10. `12-utf8` - UTF-8 handling demonstration
 11. `13-flow-control` - conflation under backpressure via the `pagi.transport` handle
-12. [14-periodic-events](14-periodic-events/README.md) - cancel a request’s idle tick wait while the worker keeps both timers running
+12. [14-periodic-events](14-periodic-events/README.md) - release one viewer’s wait while the worker keeps both timers running
 13. [17-event-middleware](17-event-middleware/README.md) - combine protocol events and ticks in middleware and deliver both through `$receive`
 14. [18-bidirectional-websocket](18-bidirectional-websocket/README.md) - keep a receive across ticks and let one loop handle echo and Close
 15. `19-shutdown-cleanup` - per-connection cleanup that finishes before the process exits: a WebSocket app saves each session asynchronously on its `server_shutdown` disconnect, and `lifespan.shutdown` runs after them all

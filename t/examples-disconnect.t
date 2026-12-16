@@ -36,7 +36,7 @@ alarm 20;
 
 my %apps;
 my $selectors = $] >= 5.026 && eval { require Future::Selector; 1 };
-for my $id (qw(02 04 05 13 18 20 21)) {
+for my $id (qw(02 04 05 13 18 19 20 21)) {
     next if !$selectors && ($id eq '18' || $id eq '20');
     my ($file) = glob "$FindBin::Bin/../examples/$id-*/app.pl";
     $apps{$id} = eval "package Example$id; do \$file" or die "$id: $@ $!";
@@ -137,6 +137,34 @@ subtest '04 echoes bytes and empty text, bye sends one Close' => sub {
     is $events[2]{bytes}, "\x00\xff";
     is $events[-1]{code}, 1000;
     like $warnings[0], qr/goodbye/;
+};
+
+subtest 'a peer can leave before the WebSocket handshake' => sub {
+    for my $id (qw(04 18 19)) {
+        next unless $apps{$id};
+        my $reads = 0;
+        my $call = $apps{$id}->({type => 'websocket', 'pagi.connection' => bless({}, 'Local::Connection')},
+            sub { die 'extra receive' if $reads++; Future->done({type => 'websocket.disconnect'}) },
+            sub { die 'unexpected accept' });
+        ok $call->is_done, "$id returns without accepting";
+    }
+};
+
+subtest '13 works with a transport that only reports buffered_amount' => sub {
+    my $connection = bless {}, 'Local::Connection';
+    my $buffer = bless { bytes => 40_000 }, 'Local::Buffer';
+    sub Local::Buffer::buffered_amount { $_[0]{bytes} }
+    my @sent;
+    my $call = $apps{'13'}->({type => 'sse', 'pagi.connection' => $connection, 'pagi.transport' => $buffer},
+        sub { die 'unexpected receive' }, sub { push @sent, $_[0]{type}; Future->done });
+    tick();
+    is \@sent, ['sse.start'], 'skip the stale reading';
+    $buffer->{bytes} = 0;
+    tick() if !$call->is_ready;
+    is \@sent, ['sse.start', 'sse.send'], 'send the next reading';
+    $connection->end;
+    tick() if !$call->is_ready;
+    ok $call->is_done;
 };
 
 for my $id (qw(02 05 13)) {

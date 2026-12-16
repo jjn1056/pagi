@@ -2,8 +2,6 @@ use strict;
 use warnings;
 use Future::AsyncAwait;
 
-# A receive already tells us when the peer closes.
-
 async sub app {
     my ($scope, $receive, $send) = @_;
     die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'websocket';
@@ -15,12 +13,8 @@ async sub app {
 
     while ($conn->is_connected) {
         my $frame = await $receive->();
-        if ($frame->{type} eq 'websocket.disconnect' || !$conn->is_connected) {
-            my $reason = $conn->disconnect_reason;
-            warn defined $reason ? "session ended: $reason\n"
-                                 : "client closed: code " . ($conn->close_code // 'none') . "\n";
-            return;
-        }
+        last if $frame->{type} eq 'websocket.disconnect' || !$conn->is_connected;
+
         if (($frame->{text} // '') eq 'bye') {
             await $send->({ type => 'websocket.close', code => 1000 });
             warn "session ended: we said goodbye\n";
@@ -29,6 +23,10 @@ async sub app {
         my %payload = defined $frame->{text} ? (text => $frame->{text}) : (bytes => $frame->{bytes});
         await $send->({ type => 'websocket.send', %payload });
     }
+
+    my $reason = $conn->disconnect_reason;
+    warn defined $reason ? "session ended: $reason\n"
+                         : "client closed: code " . ($conn->close_code // 'none') . "\n";
 }
 
 \&app;

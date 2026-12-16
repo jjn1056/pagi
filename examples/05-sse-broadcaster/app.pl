@@ -28,9 +28,8 @@ async sub app {
         await $send->({ type => 'sse.send', %$msg });
     }
 
-    # A finite stream ends with sse.close, sent only to a client that is
-    # still there: a stream cut short does not claim to be complete.
+    # Only a complete stream gets a close event.
     await $send->({ type => 'sse.close' }) if $conn->is_connected;
 }
 
-\&app;  # Return coderef when loaded via do
+\&app;

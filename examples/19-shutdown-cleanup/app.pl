@@ -50,31 +50,26 @@ my $next_id = 0;
 
 async sub handle_websocket {
     my ($scope, $receive, $send) = @_;
-    my $id = ++$next_id;
-    my $conn = $scope->{'pagi.connection'};
-    my @messages;
-
-    await $receive->();                                  # websocket.connect
+    my $event = await $receive->();
+    return unless $event->{type} eq 'websocket.connect';
     await $send->({ type => 'websocket.accept' });
 
+    my $id = ++$next_id;
+    my @messages;
     while (1) {
-        my $event = await $receive->();
-        if ($event->{type} eq 'websocket.receive') {
-            push @messages, $event->{text} // '';
-            await $send->({ type => 'websocket.send', text => "noted: " . scalar(@messages) });
-        }
-        elsif ($event->{type} eq 'websocket.disconnect') {
-            # Why it ended is a standard token on the connection object (Www
-            # "Standard Disconnect Reasons"), the same on every scope type. The
-            # event's own reason is the peer's text when the peer closed, so
-            # a client could send "server_shutdown" there; it cannot set this.
-            my $why = ($conn->disconnect_reason // '') eq 'server_shutdown'
-                    ? 'server shutdown' : 'client left';
-            print STDERR "session $id: ended ($why, code $event->{code})\n";
-            await save_session($id, \@messages);
-            return;
-        }
+        $event = await $receive->();
+        last if $event->{type} eq 'websocket.disconnect';
+        next unless $event->{type} eq 'websocket.receive';
+        push @messages, $event->{text} // '';
+        await $send->({ type => 'websocket.send', text => "noted: " . scalar(@messages) });
     }
+
+    # The server supplies the reason token. The peer controls the Close text.
+    my $conn = $scope->{'pagi.connection'};
+    my $why = ($conn->disconnect_reason // '') eq 'server_shutdown'
+            ? 'server shutdown' : 'client left';
+    print STDERR "session $id: ended ($why, code $event->{code})\n";
+    await save_session($id, \@messages);
 }
 
 my $app = async sub {

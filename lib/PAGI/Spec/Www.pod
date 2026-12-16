@@ -1035,16 +1035,12 @@ an event following cancellation.
 Applications that intend to continue consuming input SHOULD retain their
 pending receive across other asynchronous events, such as timers.
 
-B<Observing the end of a scope.> The callbacks are how anything that is not
-the scope's own receive loop learns how the scope ended: audit, metrics,
-subscription cleanup, a framework's close hook. They fire on every terminal
-outcome, including a completed refusal and an C<abort>. A receive loop on an
-accepted WebSocket needs no extra handling, because C<websocket.disconnect>
-arrives on every ending; an affirmative C<is_connected> check in the loop
-condition is a readability preference this specification neither requires
-nor discourages. A consumer that must act on either outcome registers both
-callback families; C<disconnect_future> resolves only on an abnormal end. A
-clean end leaves no watcher or timer behind.
+B<Observing the end of a scope.> A receive loop on an accepted WebSocket
+gets C<websocket.disconnect> on every ending. Code outside the loop can
+register C<on_end> once for either outcome, including a completed refusal
+or an C<abort>. Use C<on_complete> or C<on_disconnect> when only one
+outcome matters. C<end_future> observes both outcomes, while
+C<disconnect_future> resolves only on an abnormal end.
 
 B<No response and incomplete.> Returning from a C<websocket> scope without
 C<websocket.accept> or a refusal, or from an C<sse> scope without
@@ -1079,38 +1075,19 @@ to end cleanly from the application's side, and it is an explicit event.
         await $send->({ type => 'http.response.body', body => $result, more => 0 });
     }
 
-=head3 Example: Cleanup on Disconnect vs. Completion
+=head3 Example: Logging disconnect and completion
 
-    use v5.24;
-    use warnings;
-    use Future::AsyncAwait;
+Use C<on_end> when the same observer needs to record either outcome.
+A clean end supplies an undefined reason.
 
-    async sub handler {
-        my ($scope, $receive, $send) = @_;
-        my $conn = $scope->{'pagi.connection'};
+    $conn->on_end(sub {
+        my ($reason) = @_;
+        log_info(defined $reason ? "Request interrupted: $reason" : "Response complete");
+    });
 
-        my $temp_file = create_temp_file();
-
-        # Abnormal end: client vanished, or a timeout/error fired mid-request.
-        $conn->on_disconnect(sub {
-            my ($reason) = @_;
-            $temp_file->unlink;
-            log_info("Aborted, client gone: $reason");
-        });
-
-        # Clean end: the response was fully delivered.
-        $conn->on_complete(sub {
-            $temp_file->unlink;
-            log_info("Delivered OK");
-        });
-
-        my $result = await process_data($temp_file);
-        await send_response($send, $result);
-    }
-
-Exactly one of the two callbacks runs, so the temp file is always removed
-exactly once -- no manual cleanup in the request body, and no risk of a
-double-unlink.
+A callback can run while the handler is still working. If the handler
+is processing a temporary file, release it when that work finishes.
+Closing the connection alone does not mean the file is safe to remove.
 
 =head3 Example: Work That Stops When the Client Leaves
 

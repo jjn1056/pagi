@@ -2,6 +2,7 @@
 use strict;
 use warnings;
 use Test2::V0;
+use FindBin;
 
 # Skip if Future::IO is not installed
 BEGIN {
@@ -18,6 +19,22 @@ use Future::IO::Impl::IOAsync;
 
 my $loop = IO::Async::Loop->new;
 
+# Run the published handlers so the tests exercise what readers copy.
+my %examples;
+sub example {
+    my ($section) = @_;
+    return $examples{$section} if $examples{$section};
+    open my $fh, '<', "$FindBin::Bin/../lib/PAGI/Tutorial.pod" or die $!;
+    my $pod = do { local $/; <$fh> };
+    my ($part) = grep { /^\Q$section\E / } split /^=head2 /m, $pod;
+    my ($code) = ($part // '') =~ /(^  use strict;.*?^  \\&app;)/ms
+        or die "No app in section $section";
+    (my $package = $section) =~ tr/./_/;
+    my $app = eval "package Example$package; $code";
+    die $@ if $@;
+    return $examples{$section} = $app;
+}
+
 # =============================================================================
 # Test: Hello World app (Section 1.3)
 # =============================================================================
@@ -27,22 +44,7 @@ subtest 'hello world app' => sub {
     my $receive = async sub { { type => 'http.request', body => '', more => 0 } };
     my $scope = { type => 'http' };
 
-    my $app = async sub {
-        my ($scope, $receive, $send) = @_;
-        die "Expected http scope" unless $scope->{type} eq 'http';
-
-        await $send->({
-            type => 'http.response.start',
-            status => 200,
-            headers => [['content-type', 'text/plain']],
-        });
-
-        await $send->({
-            type => 'http.response.body',
-            body => 'Hello, World!',
-        });
-    };
-
+    my $app = example('1.3');
     $loop->await($app->($scope, $receive, $send));
 
     is scalar(@events), 2, 'sent 2 events';
@@ -103,148 +105,73 @@ subtest 'non-blocking app with sleep' => sub {
     is $events[1]{body}, 'Non-blocking operations completed!', 'body is correct';
 };
 
-# =============================================================================
-# Test: Reading request body (Section 2.3)
-# =============================================================================
 subtest 'reading request body' => sub {
-    my @events;
-    my $send = async sub { push @events, shift };
-
-    my @body_chunks = (
+    my $app = example('2.3');
+    my @sent;
+    my $send = sub { push @sent, $_[0]; Future->done };
+    my @chunks = (
         { type => 'http.request', body => 'Hello, ', more => 1 },
         { type => 'http.request', body => 'PAGI!', more => 0 },
     );
-    my $chunk_idx = 0;
-    my $receive = async sub { $body_chunks[$chunk_idx++] };
-    my $scope = { type => 'http' };
-
-    my $app = async sub {
-        my ($scope, $receive, $send) = @_;
-        die "Expected http scope" unless $scope->{type} eq 'http';
-
-        my $body = '';
-        while (1) {
-            my $event = await $receive->();
-            $body .= $event->{body} if defined $event->{body};
-            last unless $event->{more};
-        }
-
-        my $response_body = "You sent: " . (length($body) ? $body : "(empty)");
-
-        await $send->({
-            type => 'http.response.start',
-            status => 200,
-            headers => [['content-type', 'text/plain']],
-        });
-
-        await $send->({
-            type => 'http.response.body',
-            body => $response_body,
-        });
-    };
-
-    $loop->await($app->($scope, $receive, $send));
-
-    is $events[1]{body}, 'You sent: Hello, PAGI!', 'echoed body correctly';
+    $app->({type => 'http'}, sub { Future->done(shift @chunks) }, $send)->get;
+    is $sent[1]{body}, 'You sent: Hello, PAGI!';
+    @sent = ();
+    $app->({type => 'http'}, sub { Future->done({type => 'http.disconnect'}) }, $send)->get;
+    is \@sent, [], 'no response to an interrupted upload';
 };
 
-# =============================================================================
-# Test: WebSocket echo (Section 2.4)
-# =============================================================================
 subtest 'websocket echo' => sub {
-    my @events;
-    my $send = async sub { push @events, shift };
-
-    my @messages = (
+    my $app = example('2.4');
+    my @sent;
+    my $send = sub { push @sent, $_[0]; Future->done };
+    my @frames = (
         { type => 'websocket.connect' },
         { type => 'websocket.receive', text => 'Hello!' },
+        { type => 'websocket.receive', bytes => "\0" },
         { type => 'websocket.disconnect', code => 1000, reason => 'Normal' },
     );
-    my $msg_idx = 0;
-    my $receive = async sub { $messages[$msg_idx++] };
-    my $scope = { type => 'websocket' };
-
-    my $app = async sub {
-        my ($scope, $receive, $send) = @_;
-        die "Expected websocket scope" unless $scope->{type} eq 'websocket';
-
-        # Wait for connect
-        my $event = await $receive->();
-
-        # Accept
-        await $send->({ type => 'websocket.accept' });
-
-        # Echo loop
-        while (1) {
-            $event = await $receive->();
-
-            if ($event->{type} eq 'websocket.disconnect') {
-                last;
-            }
-
-            if (defined $event->{text}) {
-                await $send->({
-                    type => 'websocket.send',
-                    text => "Echo: $event->{text}",
-                });
-            }
-        }
-    };
-
-    $loop->await($app->($scope, $receive, $send));
-
-    is scalar(@events), 2, 'sent 2 events (accept + echo)';
-    is $events[0]{type}, 'websocket.accept', 'first event is accept';
-    is $events[1]{type}, 'websocket.send', 'second event is send';
-    is $events[1]{text}, 'Echo: Hello!', 'echoed text correctly';
+    $app->({type => 'websocket'}, sub { Future->done(shift @frames) }, $send)->get;
+    is \@sent, [
+        { type => 'websocket.accept' },
+        { type => 'websocket.send', text => 'Echo: Hello!' },
+        { type => 'websocket.send', bytes => "\0" },
+    ];
+    @sent = ();
+    $app->({type => 'websocket'}, sub { Future->done({type => 'websocket.disconnect'}) }, $send)->get;
+    is \@sent, [], 'a peer that left during the handshake gets no accept';
 };
 
-# =============================================================================
-# Test: Streaming response (Section 2.6)
-# =============================================================================
-subtest 'streaming response' => sub {
-    use Future::IO;
+{ package Local::Viewer; sub is_connected { !$_[0]{gone} } }
 
-    my @events;
-    my $send = async sub { push @events, shift };
-    my $receive = async sub { { type => 'http.request', body => '', more => 0 } };
-    my $scope = { type => 'http' };
-
-    my $app = async sub {
-        my ($scope, $receive, $send) = @_;
-        die "Expected http scope" unless $scope->{type} eq 'http';
-
-        await $send->({
-            type => 'http.response.start',
-            status => 200,
-            headers => [['content-type', 'text/plain']],
-        });
-
-        # Send 3 chunks with minimal delay
-        for my $i (1..3) {
-            await $send->({
-                type => 'http.response.body',
-                body => "Chunk $i\n",
-                more => 1,
-            });
-            await Future::IO->sleep(0.001);  # Minimal delay
-        }
-
-        await $send->({
-            type => 'http.response.body',
-            body => "Done!\n",
-        });
+for my $type (qw(sse http)) {
+    subtest "$type stops after a disconnect during sleep" => sub {
+        my $app = example($type eq 'sse' ? '2.5' : '2.6');
+        my $conn = bless {}, 'Local::Viewer';
+        my $scope = {type => $type, 'pagi.connection' => $conn};
+        my (@sent, $timer);
+        my $send = sub { push @sent, $_[0]; Future->done };
+        no warnings 'redefine';
+        local *Future::IO::sleep = sub { $timer = Future->new };
+        my $call = $app->($scope, sub { die 'unexpected read' }, $send);
+        is scalar @sent, 2, 'start and first chunk';
+        $conn->{gone} = 1;
+        $timer->done;
+        ok $call->is_done, 'handler returned';
+        is scalar @sent, 2, 'no more sends';
+        $call->cancel unless $call->is_ready;
     };
+}
 
-    $loop->await($app->($scope, $receive, $send));
-
-    is scalar(@events), 5, 'sent 5 events (start + 3 chunks + final)';
-    is $events[1]{body}, "Chunk 1\n", 'first chunk correct';
-    is $events[2]{body}, "Chunk 2\n", 'second chunk correct';
-    is $events[3]{body}, "Chunk 3\n", 'third chunk correct';
-    is $events[4]{body}, "Done!\n", 'final chunk correct';
-    is $events[1]{more}, 1, 'chunk 1 has more=1';
-    ok !$events[4]{more}, 'final chunk has more=0 or undef';
+subtest 'streaming response' => sub {
+    my $app = example('2.6');
+    my @sent;
+    my $scope = {type => 'http', 'pagi.connection' => bless({}, 'Local::Viewer')};
+    no warnings 'redefine';
+    local *Future::IO::sleep = sub { Future->done };
+    $app->($scope, sub { die 'unexpected read' }, sub { push @sent, $_[0]; Future->done })->get;
+    is shift(@sent)->{type}, 'http.response.start';
+    is [map { $_->{body} } @sent], [(map { "Chunk $_\n" } 1..5), "Done!\n"];
+    is [map { $_->{more} // 0 } @sent], [1, 1, 1, 1, 1, 0];
 };
 
 # =============================================================================

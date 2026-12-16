@@ -51,33 +51,18 @@ could look like this:
 
     async sub app {
         my ($scope, $receive, $send) = @_;
-        # Only handle 'lifespan' protocol
-        if ($scope->{type} eq 'lifespan') {
+        die "Unsupported protocol type: $scope->{type}" unless $scope->{type} eq 'lifespan';
 
-            while (1) {
-                my $message = await $receive->();
-
-                if ($message->{type} eq 'lifespan.startup') {
-                    # ... Do some startup actions here ...
-                    await $send->({
-                        type => 'lifespan.startup.complete',
-                    });
-                }
-                elsif ($message->{type} eq 'lifespan.shutdown') {
-                    # ... Do some shutdown/cleanup actions here ...
-                    await $send->({
-                        type => 'lifespan.shutdown.complete',
-                    });
-                    return; # End the loop
-                }
-                else {
-                    # Unknown or additional message type; you can handle it or ignore it
-                }
+        while (1) {
+            my $event = await $receive->();
+            if ($event->{type} eq 'lifespan.startup') {
+                # ... initialize shared resources ...
+                await $send->({ type => 'lifespan.startup.complete' });
             }
-
-        }
-        else {
-            die "Unsupported protocol type: $scope->{type}";
+            elsif ($event->{type} eq 'lifespan.shutdown') {
+                # ... release shared resources ...
+                return await $send->({ type => 'lifespan.shutdown.complete' });
+            }
         }
     }
 
