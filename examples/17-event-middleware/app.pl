@@ -49,6 +49,13 @@ sub with_ticks ($inner) {
             return;
         }
 
+        # Observe departures without touching the input queue. A failed
+        # read or write still belongs to the application.
+        my $conn = $scope->{'pagi.connection'};
+        $conn->on_disconnect(sub ($reason, $detail) {
+            warn "Tick stream interrupted: $reason\n";
+        });
+
         my $selector = Future::Selector->new;
         my ($input, $tick, $batch, %ready);
 
@@ -94,10 +101,9 @@ my $app = async sub ($scope, $receive, $send) {
         headers => [ ['content-type', 'application/x-ndjson'] ],
     });
 
-    my $conn = $scope->{'pagi.connection'};
-    while ($conn->is_connected) {
+    while (1) {
         my $event = await $receive->();
-        last if $event->{type} eq 'http.disconnect' || !$conn->is_connected;
+        last if $event->{type} eq 'http.disconnect';
         next unless $event->{type} eq 'tick';
 
         await $send->({

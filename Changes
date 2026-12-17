@@ -13,25 +13,15 @@
   - Cancelling a pending server receive preserves input. Middleware may
     already have received an event. Examples keep that receive across
     ticks and replace it only after consuming its result.
-  - Www: an application sends its terminal event only when its work
-    finished ("Application Left a Response Incomplete": one that stopped
-    because its client left MUST NOT send it, since every intermediary in
-    the $send chain still sees it). The examples and the Cookbook show the
-    check.
-  - Core spec 0.5 -> 0.6, "Send Completion Contract": a send made after
-    the connection has closed, however it ended, still does no work and
-    resolves successfully, but on a later turn of the event loop, never
-    within the call to $send. An already resolved Future let an application
-    whose only waits are sends run without returning to the loop, so the
-    end of the scope never reached it. Cancelling such a send's Future
-    has no effect on the server. A protocol may still make
-    a send after the application's own terminal event an error, and sends
-    pending when the connection closes still settle at once.
-  - Www 0.7: a WebSocket send made once the server has sent a Close of its
-    own (in reply to the peer's, or on shutdown) is discarded the same way.
-    A sender can check is_connected after each send before doing more
-    work. PAGI::Upgrading's 0.6 TO 0.7 section lists it for
-    server implementers.
+  - Core 0.7 and WWW 0.8: interrupted HTTP and SSE receives and affected
+    sends fail with category pagi.disconnected and the scope's reason.
+    Clean completion keeps its events. WebSocket receives still report
+    websocket.disconnect with close metadata.
+  - A successful send cannot confirm delivery. A failed send can already
+    have written part of the event. A late send after an abnormal end
+    fails on a later loop turn without consuming its payload.
+  - PAGI::Upgrading, the Cookbook and the examples cover complete uploads,
+    awaited writes, rollback and cleanup when the client leaves.
   - Www 0.7, "Header byte safety": a server fails the send for a header
     whose name is not a valid field name or whose value is not a valid
     field value, as RFC 9110 S5.1 and S5.5 define them, in place of a list

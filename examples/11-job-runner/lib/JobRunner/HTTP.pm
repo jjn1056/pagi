@@ -41,25 +41,14 @@ sub handler {
         my $method = $scope->{method};
         my $path = $scope->{path};
 
-        # Route to appropriate handler
+        # An interrupted upload must reach the caller before it can enqueue a job.
         my ($status, $headers, $body);
-
-        try {
-            if ($path =~ m{^/api/}) {
-                ($status, $headers, $body) = await _handle_api($method, $path, $receive);
-            } else {
-                ($status, $headers, $body) = _handle_static($path);
-            }
-        } catch ($error) {
-            warn "HTTP Error: $error";
-            ($status, $headers, $body) = (
-                500,
-                [['content-type', 'application/json']],
-                $JSON->encode({ error => "Internal server error", details => "$error" })
-            );
+        if ($path =~ m{^/api/}) {
+            ($status, $headers, $body) = await _handle_api($method, $path, $receive);
+        } else {
+            ($status, $headers, $body) = _handle_static($path);
         }
 
-        return unless defined $status;  # disconnected during upload
         await $send->({
             type    => 'http.response.start',
             status  => $status,
@@ -138,7 +127,7 @@ async sub _create_job ($receive) {
     my $body = '';
     while (1) {
         my $event = await $receive->();
-        return if $event->{type} eq 'http.disconnect';
+        die "Incomplete HTTP body\n" unless $event->{type} eq 'http.request';
         $body .= $event->{body} // '';
         last unless $event->{more};
     }

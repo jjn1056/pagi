@@ -11,6 +11,95 @@ Each section below covers one version of the HTTP/WebSocket/SSE sub-spec
 writing to the raw spec, framework authors, and server implementers. The
 version a server implements is C<< $scope->{pagi}{spec_version} >>.
 
+=head1 0.7 TO 0.8
+
+WWW 0.8 requires Core 0.7. If a client leaves during an upload,
+C<< await $receive->() >> now raises an exception. If the client leaves
+while you are sending a response, the first affected C<< await $send->(...) >>
+does the same. Both Futures fail with category C<pagi.disconnected> and
+the scope's disconnect reason as the first detail.
+
+    Operation                WWW 0.7                WWW 0.8
+    Interrupted HTTP read    http.disconnect        failed Future
+    Interrupted SSE read     sse.disconnect         failed Future
+    Interrupted send         could succeed          failed Future
+    WebSocket peer Close     websocket.disconnect   websocket.disconnect
+
+=head2 Application authors
+
+Suppose your upload handler returned when it saw C<http.disconnect>.
+If the caller takes a normal return to mean the import succeeded, it
+can commit a partial upload. Read through the final C<http.request>,
+including any bytes on that event.
+
+    use v5.40;
+    use Future::AsyncAwait;
+
+    async sub read_upload ($receive) {
+        my $body = '';
+        while (1) {
+            my $event = await $receive->();
+            die "Incomplete upload\n" unless $event->{type} eq 'http.request';
+            $body .= $event->{body} // '';
+            return $body unless $event->{more};
+        }
+    }
+
+An interrupted read fails at C<await>. The event check handles a
+different case. If another part of the application finishes the response
+early, C<http.disconnect> still reports a clean end to the scope.
+Only a final request event tells you the upload is complete. The same
+distinction applies to C<sse.request> and C<sse.disconnect>.
+
+For a short list of lines you already have, await each send. If one
+fails, the loop stops there. Here an empty list gets an empty body.
+
+    use v5.40;
+    use Future::AsyncAwait;
+
+    async sub send_lines ($send, @lines) {
+        await $send->({ type => 'http.response.start', status => 200 });
+        do {
+            my $body = @lines ? shift(@lines) . "\n" : '';
+            await $send->({
+                type => 'http.response.body', body => $body,
+                more => @lines ? 1 : 0,
+            });
+        } while (@lines);
+    }
+
+Use C<is_connected> before starting expensive work you can skip.
+A client can leave between the check and the send. A failed send
+can have delivered some or all of a line, so replaying it can duplicate
+output. For a source that can wait indefinitely, arrange a wakeup with
+C<on_end>. See L<PAGI::Cookbook/Detecting client disconnect>.
+
+=head2 Framework authors
+
+An application written for 0.7 can skip cleanup after an C<await> that
+now fails. Put cleanup on both success and failure paths. Let a failed
+read reach the owner of the transaction before recovering. A middleware
+that only counts departures can use C<on_disconnect> without reading
+the body. See L<PAGI::Cookbook/Handling one failure category>.
+
+In the other direction, a 0.8 application on a 0.7 server can keep
+working after a discarded send, and an interrupted upload can still
+deliver C<http.disconnect>. If you support both versions, check
+C<< $scope->{pagi}{spec_version} >> at the boundary. An omitted WWW
+version means C<0.1>. An older server cannot tell you exactly which
+send it discarded.
+
+=head2 Server implementers
+
+Advertise C<version> C<'0.7'> for Core and C<spec_version> C<'0.8'>
+for HTTP, WebSocket and SSE once you implement both contracts.
+The lifespan sub-spec stays at C<'0.3'>. Set the reason before waking
+readers. Fail interrupted sends as soon as their resources are safe
+to release. A send attempted after an abnormal end fails on a later
+event-loop turn. Keep the application alive through cleanup. See
+L<PAGI::Spec/Send Completion Contract> and
+L<PAGI::Spec::Www/"Interrupted I/O">.
+
 =head1 0.6 TO 0.7
 
 Sub-spec 0.7 lets an application issue a send before an earlier one has

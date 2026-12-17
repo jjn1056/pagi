@@ -763,7 +763,9 @@ For lifespan, you receive startup and shutdown events:
 
 =head3 $send - Sending Events to Client
 
-C<$send> is an asynchronous code reference that sends events to the client. It returns a L<Future> that completes when the event has been sent:
+C<$send> is an asynchronous code reference that sends events to the client. It returns a L<Future>. Await it to let the server finish with the event.
+If the connection breaks during the send, the await fails. A successful
+return gives no guarantee that the client received the bytes.
 
   await $send->({ type => 'http.response.start', status => 200, headers => [...] });
   await $send->({ type => 'http.response.body', body => 'Hello' });
@@ -835,7 +837,7 @@ Let's build a complete HTTP request handler that reads the request body and echo
       my $body = '';
       while (1) {
           my $event = await $receive->();
-          return if $event->{type} eq 'http.disconnect';
+          die "Incomplete HTTP body\n" unless $event->{type} eq 'http.request';
           $body .= $event->{body} // '';
           last unless $event->{more};  # Stop when no more chunks
       }
@@ -876,7 +878,9 @@ Key points:
 
 =over 4
 
-=item * Always check C<more> to know when the request body is complete
+=item * Include the bytes on the final C<http.request> event. The body ends when C<more> is false or absent.
+
+=item * A client leaving during the upload makes C<< await $receive->() >> fail. C<http.disconnect> means the response ended cleanly. A reader still waiting for bytes must treat that as incomplete input.
 
 =item * Send C<http.response.start> before sending any body
 
@@ -963,16 +967,14 @@ Server-Sent Events allow the server to push updates to clients over HTTP. Here's
       # Only handle SSE connections
       die "Expected sse scope" unless $scope->{type} eq 'sse';
 
-      my $conn = $scope->{'pagi.connection'};
       await $send->({
           type => 'sse.start',
           status => 200,
           headers => [['cache-control', 'no-cache']],
       });
 
-      while ($conn->is_connected) {
+      while (1) {
           await $send->({ type => 'sse.send', data => scalar localtime });
-          last unless $conn->is_connected;
           await Future::IO->sleep(1);
       }
   }
@@ -1014,7 +1016,7 @@ Key points:
 
 =item * End a finite stream with C<sse.close>; returning without it is an incomplete response
 
-=item * If the client leaves during the one-second pause, the loop exits when the pause finishes.
+=item * If the client leaves during a pause, the next send fails with C<pagi.disconnected>. For an idle feed, see L<PAGI::Cookbook/Detecting client disconnect>.
 
 =item * SSE is unidirectional (server to client only)
 
@@ -1034,7 +1036,6 @@ You can stream HTTP response bodies by sending multiple C<http.response.body> ev
 
       die "Expected http scope" unless $scope->{type} eq 'http';
 
-      my $conn = $scope->{'pagi.connection'};
       await $send->({
           type => 'http.response.start',
           status => 200,
@@ -1043,7 +1044,6 @@ You can stream HTTP response bodies by sending multiple C<http.response.body> ev
 
       my $lines = 6;
       for my $n (1 .. $lines) {
-          return unless $conn->is_connected;
           my $more = $n < $lines ? 1 : 0;
           await $send->({
               type => 'http.response.body',
@@ -1051,7 +1051,6 @@ You can stream HTTP response bodies by sending multiple C<http.response.body> ev
               more => $more,
           });
 
-          return unless $conn->is_connected;
           await Future::IO->sleep(1) if $more;
       }
   }
@@ -1297,8 +1296,8 @@ respond yourself and return without calling C<$app>:
 
 =head3 Errors and the Return Value
 
-A middleware B<must> let exceptions from the inner app propagate -- never
-swallow them silently. If you catch in order to log, rethrow:
+If you catch an exception to log it, rethrow it so the caller can
+still act on the failure.
 
   my $result = eval { await $app->($scope, $receive, $send) };
   if (my $err = $@) {
@@ -1315,6 +1314,10 @@ observe or rewrite the response, wrap C<$send>; never reach for the return
 value. (Frameworks built on PAGI may use return values for their own internal
 composition, but they convert them to events before handing control back to the
 server.)
+
+Returning normally from an error handler can cause an outer transaction
+to commit partial work, even if the client gets an HTTP 413. See
+L<PAGI::Cookbook/Catching an exception can turn failure into success>.
 
 =head3 Stacking
 
@@ -1596,6 +1599,21 @@ When you use C<-E<gt>retain>, you're creating a detached Future outside the tree
 
 The server only sees the tree. Detached futures are orphaned.
 
+=head3 Handling One Failure Category
+
+Suppose you can quote a cached price when the catalog is offline.
+Attach L<Future/catch> to the catalog lookup and return the cache
+lookup's Future from the handler.
+
+  my $price = await $catalog->price_for($sku)->catch(
+      offline => sub { $cache->price_for($sku) },
+  );
+
+The same C<await> waits for the fallback if the catalog reports
+C<offline>. An invalid SKU still fails the lookup, as does a failed
+cache read. See L<PAGI::Cookbook/Handling one failure category> for
+an asynchronous handler.
+
 =head3 A Scope Key Set in Middleware "Vanishes"
 
 If you set a plain value on C<$scope> in one middleware and try to read it in
@@ -1674,12 +1692,16 @@ implementations.
 
 =head2 3.2 Event Reference
 
+After an abnormal end, HTTP and SSE reads and all WWW sends fail
+with C<pagi.disconnected>. A WebSocket read still returns a close
+event. See L<PAGI::Spec::Www/"Interrupted I/O">.
+
 =head3 HTTP Events
 
 Receive:
 
   { type => 'http.request', body => $bytes, more => 1 }
-  { type => 'http.disconnect' }
+  { type => 'http.disconnect' }   # clean end
 
 Send:
 
@@ -1706,8 +1728,8 @@ Send:
 
 Receive:
 
-  { type => 'sse.connect' }
-  { type => 'sse.disconnect' }
+  { type => 'sse.request', body => $bytes, more => 0 }
+  { type => 'sse.disconnect' }    # clean end
 
 Send:
 

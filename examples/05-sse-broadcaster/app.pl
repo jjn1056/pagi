@@ -4,7 +4,6 @@ use Future::IO;
 
 async sub app ($scope, $receive, $send) {
     die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'sse';
-    my $conn = $scope->{'pagi.connection'};
 
     await $send->({
         type    => 'sse.start',
@@ -19,14 +18,12 @@ async sub app ($scope, $receive, $send) {
     );
 
     for my $msg (@events) {
-        return unless $conn->is_connected;
         await Future::IO->sleep(1);
-        return unless $conn->is_connected;
         await $send->({ type => 'sse.send', %$msg });
     }
 
     # Only a complete stream gets a close event.
-    await $send->({ type => 'sse.close' }) if $conn->is_connected;
+    await $send->({ type => 'sse.close' });
 }
 
 \&app;

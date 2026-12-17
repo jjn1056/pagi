@@ -116,7 +116,10 @@ subtest 'reading request body' => sub {
     $app->({type => 'http'}, sub { Future->done(shift @chunks) }, $send)->get;
     is $sent[1]{body}, 'You sent: Hello, PAGI!';
     @sent = ();
-    $app->({type => 'http'}, sub { Future->done({type => 'http.disconnect'}) }, $send)->get;
+    my $call = $app->({type => 'http'}, sub { Future->fail("gone\n", 'pagi.disconnected', 'client_closed') }, $send);
+    is [($call->failure)[1,2]], ['pagi.disconnected', 'client_closed'];
+    like dies { $app->({type => 'http'}, sub { Future->done({type => 'http.disconnect'}) }, $send)->get },
+        qr/incomplete/i, 'early completion cannot be mistaken for EOF';
     is \@sent, [], 'no response to an interrupted upload';
 };
 
@@ -149,15 +152,20 @@ for my $type (qw(sse http)) {
         my $conn = bless {}, 'Local::Viewer';
         my $scope = {type => $type, 'pagi.connection' => $conn};
         my (@sent, $timer);
-        my $send = sub { push @sent, $_[0]; Future->done };
+        my $send = sub {
+            return Future->fail("peer left\n", 'pagi.disconnected', 'client_closed') if $conn->{gone};
+            push @sent, $_[0];
+            return Future->done;
+        };
         no warnings 'redefine';
         local *Future::IO::sleep = sub { $timer = Future->new };
         my $call = $app->($scope, sub { die 'unexpected read' }, $send);
         is scalar @sent, 2, 'start and first chunk';
         $conn->{gone} = 1;
         $timer->done;
-        ok $call->is_done, 'handler returned';
-        is scalar @sent, 2, 'no more sends';
+        ok $call->is_failed, 'handler reports a failed send';
+        is [($call->failure)[1,2]], ['pagi.disconnected', 'client_closed'] if $call->is_failed;
+        is scalar @sent, 2, 'no more output';
         $call->cancel unless $call->is_ready;
     };
 }

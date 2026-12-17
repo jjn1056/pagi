@@ -28,11 +28,13 @@ my $app = do "$FindBin::Bin/../examples/11-job-runner/app.pl" or die $@ || $!;
 subtest 'an incomplete upload cannot enqueue a job' => sub {
     my @request = (
         {type => 'http.request', body => '{"job_type":"countdown"}', more => 1},
-        {type => 'http.disconnect'},
+
     );
     my @sent;
-    $app->({type => 'http', method => 'POST', path => '/api/jobs'},
-        sub { Future->done(shift @request) }, sub { push @sent, $_[0]; Future->done })->get;
+    my $call = $app->({type => 'http', method => 'POST', path => '/api/jobs'},
+        sub { @request ? Future->done(shift @request) : Future->fail("gone\n", 'pagi.disconnected', 'client_closed') },
+        sub { push @sent, $_[0]; Future->done });
+    is [($call->failure)[1,2]], ['pagi.disconnected', 'client_closed'];
     is JobRunner::Queue::get_all_jobs(), [];
     is \@sent, [];
 };
@@ -116,12 +118,33 @@ subtest 'WebSocket uses server keepalive and awaits broadcasts' => sub {
     $conn->abort;
     $input->done({type => 'websocket.disconnect'});
     ok !$call->is_ready && !$audit->is_ready, 'the middleware still owns work';
-    $audit->fail("broadcast audit failed\n");
+    my @failure = ("broadcast audit failed\n", 'audit', 'storage', 42);
+    $audit->fail(@failure);
     ok $call->is_failed;
-    is scalar $call->failure, "broadcast audit failed\n" if $call->is_failed;
+    is [$call->failure], \@failure if $call->is_failed;
     my $count = @sent;
     JobRunner::Queue::create_job('echo', {});
     is scalar @sent, $count, 'subscriber removed';
+};
+
+subtest 'two overlapping broadcasts keep an audit failure visible after peer loss' => sub {
+    my $conn = bless {}, 'Local::Connection';
+    my ($input, $write, $audit) = (Future->new, Future->new, Future->new);
+    my @updates = ($write, $audit);
+    my $first = 1;
+    my $call = $app->({type => 'websocket', 'pagi.connection' => $conn},
+        sub { $first-- ? Future->done({type => 'websocket.connect'}) : $input },
+        sub {
+            return shift @updates if ($_[0]{text} // '') =~ /job_created/;
+            return Future->done;
+        });
+    JobRunner::Queue::create_job('echo', {}) for 1..2;
+    $conn->abort;
+    $input->done({type => 'websocket.disconnect', code => 1006});
+    $write->fail("peer left\n", 'pagi.disconnected', 'client_closed');
+    ok !$call->is_ready, 'the second broadcast is still in middleware';
+    $audit->fail("audit failed\n", 'audit', 37);
+    is [$call->failure], ["audit failed\n", 'audit', 37];
 };
 
 done_testing;

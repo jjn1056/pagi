@@ -1,4 +1,5 @@
 use v5.40;
+use Future;
 use Future::AsyncAwait;
 use Future::IO;
 
@@ -32,6 +33,13 @@ async sub app ($scope, $receive, $send) {
     await $feed;
 }
 
+# Stand in for a feed that returns a Future for each reading.
+sub read_tick ($number, $fail_at) {
+    return Future->fail("feed source failed at tick $number\n", 'feed.unavailable')
+        if $fail_at && $number == $fail_at;
+    return Future->done($number);
+}
+
 async sub send_ticks ($conn, $send, $q) {
     # Only the private timer can be abandoned. Always await an in-flight send.
     my $wait;
@@ -41,20 +49,22 @@ async sub send_ticks ($conn, $send, $q) {
     my $source_failed;
     while ($conn->is_connected && (!$q->{n} || $ticks < $q->{n})) {
         $wait = Future::IO->sleep($q->{every} // 0.5);
-        my $next = $ticks + 1;
-        try {
-            await $wait;
-            die "feed source failed at tick $next\n" if $q->{fail} && $next == $q->{fail};
-        } catch ($error) {
+        try { await $wait }
+        catch ($error) {
             last if $wait->is_cancelled && !$conn->is_connected;
-            warn "feed failed after $ticks ticks: $error";
-            $source_failed = 1;
-            await $send->({ type => 'sse.send', event => 'error', data => 'feed unavailable' })
-                if $conn->is_connected;
-            last;
+            die $error;
         }
-
         last unless $conn->is_connected;
+
+        my $next = await read_tick($ticks + 1, $q->{fail})->catch(
+            'feed.unavailable' => async sub ($message, @) {
+                warn "feed failed after $ticks ticks: $message";
+                $source_failed = 1;
+                await $send->({ type => 'sse.send', event => 'error', data => 'feed unavailable' });
+                return;
+            },
+        );
+        last if $source_failed;
         $ticks = $next;
         await $send->({
             type  => 'sse.send',

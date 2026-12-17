@@ -31,9 +31,7 @@ sub handler {
             ],
         });
 
-        return unless $conn->is_connected;
         await _send_job_status($send, $job);
-        return unless $conn->is_connected;
 
         if ($job->{status} =~ /^(completed|failed|cancelled)$/) {
             await _send_final_event($send, $job);

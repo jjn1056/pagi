@@ -7,7 +7,7 @@ async sub app ($scope, $receive, $send) {
     my $body = '';
     while (1) {
         my $event = await $receive->();
-        return if $event->{type} eq 'http.disconnect';
+        die "Incomplete HTTP body\n" unless $event->{type} eq 'http.request';
         $body .= $event->{body} // '';
         last unless $event->{more};
     }

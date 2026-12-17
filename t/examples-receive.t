@@ -21,16 +21,17 @@ alarm 25;
     sub leave {
         my ($self) = @_;
         return if $self->{gone};
-        $self->{gone} = 'client_closed';
-        $_->() for values %{$self->{hooks}};
+        $self->{gone} = $_[1] // 'client_closed';
+        $_->($self->{gone}, undef) for values %{$self->{hooks}};
         $self->{end}->done($self->{gone}) if $self->{end} && !$self->{end}->is_ready;
     }
-    sub abort { $_[0]->leave }
+    sub abort { $_[0]->leave('app_abort') }
     sub end_future {
         my ($self) = @_;
         return Future->done($self->{gone}) if $self->{gone};
         return $self->{end} ||= Future->new;
     }
+    sub on_disconnect { shift->on_end(@_) }
     sub on_end {
         my ($self, $cb) = @_;
         my $id = ++$self->{serial};
@@ -182,6 +183,17 @@ for my $id (18, 20) {
         is scalar $call->failure, "output failed\n", 'preserve the original error';
     };
 
+    subtest "$id a routine write interruption cannot hide a late receive middleware error" => sub {
+        my ($input, $send) = (Future->new, Future->new);
+        my $call = serve($id, sub { $input }, sub { @sent == 1 ? Future->done : $send });
+        $timers[0]->done;
+        $conn->leave;
+        $send->fail("peer left\n", 'pagi.disconnected', 'client_closed');
+        ok !$call->is_ready && !$input->is_ready, 'still owns the receive';
+        is warnings { $input->fail("audit failed\n", 'audit.failed', 42) }, [];
+        is [$call->failure], ["audit failed\n", 'audit.failed', 42], 'independent audit failure wins';
+    };
+
     subtest "$id disconnect during the opening send starts no work" => sub {
         my $opening = Future->new;
         my $call = serve($id, sub { die 'unexpected read' }, sub { $opening });
@@ -212,8 +224,13 @@ for my $id (18, 20) {
         $conn->{gone} = 'client_closed';  # the server queues end notifications
         $timers[0]->done;
         is scalar @sent, 1, 'no tick sent';
-        $input->done({type => $id == 18 ? 'websocket.disconnect' : 'http.disconnect'});
-        ok $call->is_done;
+        if ($id == 18) {
+            $input->done({type => 'websocket.disconnect', code => 1006});
+            ok $call->is_done;
+        } else {
+            $input->fail("peer left\n", 'pagi.disconnected', 'client_closed');
+            is [$call->failure], ["peer left\n", 'pagi.disconnected', 'client_closed'];
+        }
     };
 
     subtest "$id the next receive can end the scope before a queued tick" => sub {
@@ -225,9 +242,11 @@ for my $id (18, 20) {
                 return Future->done($id == 18 ? message('a') : request(1, 1));
             }
             $conn->leave;
-            return Future->done({type => $id == 18 ? 'websocket.disconnect' : 'http.disconnect'});
+            return Future->done({type => 'websocket.disconnect', code => 1006}) if $id == 18;
+            return Future->fail("peer left\n", 'pagi.disconnected', 'client_closed');
         });
-        ok $call->is_done;
+        if ($id == 18) { ok $call->is_done }
+        else { is [$call->failure], ["peer left\n", 'pagi.disconnected', 'client_closed'] }
         is scalar @sent, 2, 'only the opening send and the echo';
     };
 }
@@ -267,7 +286,7 @@ for my $exit (qw(send timer cancel)) {
         else {
             ok !$input->is_ready && !$call->is_ready, 'owned until receive returns';
             ok !$conn->is_connected, 'abort wakes the server read';
-            $input->done({type => 'http.disconnect'});
+            $input->fail("aborted\n", 'pagi.disconnected', 'app_abort');
         }
         ok $timers[0]->is_ready;
         if ($exit ne 'cancel') {
@@ -321,6 +340,22 @@ subtest '14 waits for a tick without reading the request body' => sub {
     ok !grep { !$_->is_ready } @timers;
 };
 
+subtest '17 observes peer loss without taking input away from the reader' => sub {
+    @timers = ();
+    my ($run, $stop) = lifespan($app{17});
+    my ($input, $reads) = (Future->new, 0);
+    my $connection = bless {}, 'Local::Connection';
+    my $call = $app{17}->({type => 'http', 'pagi.connection' => $connection},
+        sub { ++$reads; $input }, sub { Future->done });
+    is $reads, 1;
+    is warnings { $connection->leave }, ["Tick stream interrupted: client_closed\n"], 'passive observer fires once';
+    $input->fail("lost\n", 'pagi.disconnected', 'client_closed', 'extra');
+    is [$call->failure], ["lost\n", 'pagi.disconnected', 'client_closed', 'extra'];
+    is $reads, 1;
+    $stop->done({type => 'lifespan.shutdown'});
+    ok $run->is_done;
+};
+
 subtest '17 delivers a disconnect that arrived between a cancelled receive and its retry' => sub {
     @timers = ();
     my ($input, $retry) = (Future->new, Future->new);
@@ -333,7 +368,7 @@ subtest '17 delivers a disconnect that arrived between a cancelled receive and i
         $got = await $receive->();
     });
     my ($run, $stop) = lifespan($handler);
-    my $call = $handler->({type => 'http'}, sub { ++$reads; $input }, sub { die 'unexpected send' });
+    my $call = $handler->({type => 'http', 'pagi.connection' => bless({}, 'Local::Connection')}, sub { ++$reads; $input }, sub { die 'unexpected send' });
     ok $first->is_cancelled && !$input->is_ready, 'only the caller stopped waiting';
     my $disconnect = {type => 'http.disconnect'};
     $input->done($disconnect);
@@ -359,7 +394,7 @@ subtest '17 queues simultaneous pairs and cancels an unused receive on exit' => 
             for my $index (1..3) { push @got, await $receive->() }
         });
         my ($run, $stop) = lifespan($handler);
-        my $call = $handler->({type => 'http'}, sub {
+        my $call = $handler->({type => 'http', 'pagi.connection' => bless({}, 'Local::Connection')}, sub {
             return $reads++ ? $idle : Future->done(request(3, 1));
         }, sub { die 'unexpected send' });
         is \@got, [request(3, 1), {type => 'tick', count => 1}, {type => 'tick', count => 2}];

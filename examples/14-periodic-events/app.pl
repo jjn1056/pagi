@@ -90,7 +90,6 @@ async sub handle_lifespan ($scope, $receive, $send) {
 
 async sub handle_http ($scope, $send) {
     my $conn = $scope->{'pagi.connection'};
-    return unless $conn->is_connected;
     my $hub = $scope->{state}{ticks};
     my $path = $scope->{path};
 
@@ -130,7 +129,6 @@ async sub handle_http ($scope, $send) {
         status  => 200,
         headers => [ ['content-type', 'application/json'] ],
     });
-    return unless $conn->is_connected;
     await $send->({
         type => 'http.response.body',
         body => JSON::PP::encode_json($data),

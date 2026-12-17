@@ -80,7 +80,6 @@ package Nano {
                 [ 'content-length', length $body ],
             ],
         });
-        return unless $conn->is_connected;
         await $send->({ type => 'http.response.body', body => $body, more => 0 });
     }
 }

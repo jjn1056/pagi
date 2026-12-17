@@ -102,6 +102,22 @@ own response and returns without ever calling C<$app>. This is the same shape as
 PSGI middleware, one level asynchronous; if you have written PSGI middleware,
 you already know how to write this.
 
+=head2 Which layer sees a disconnect?
+
+A wrapper that awaits C<$receive> or C<$send> passes failures to its
+caller unless it catches them. If you just want a count of abnormal
+endings, register C<on_disconnect> on the shared connection. It also
+fires when the client leaves while the application is doing other work.
+F<examples/17-event-middleware> shows this in a streaming application.
+
+Order matters when a layer recovers. Suppose an import commits on a
+normal return and rolls back on failure. Put the error handler outside
+the transaction. Otherwise the handler can turn an interrupted upload
+into a normal return and the transaction can commit half a file.
+A wrapper that logs an error should propagate the original failure,
+including its category and details. See
+L<PAGI::Cookbook/Handling one failure category>.
+
 =head2 Scope is cloned per layer, not shared
 
 Notice the example clones the scope (C<< my $inner = { %$scope } >>) before

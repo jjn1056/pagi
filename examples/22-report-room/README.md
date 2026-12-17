@@ -6,7 +6,7 @@ Try closing a tab between the first insert and the second.
 ## Run it
 
 Use a system with `fork`, Perl 5.40 or later and the sibling PAGI-Server
-checkout supporting WWW 0.7. Run from the repository root.
+checkout supporting WWW 0.8. Run from the repository root.
 
 ```sh
 cpanm --installdeps examples/22-report-room

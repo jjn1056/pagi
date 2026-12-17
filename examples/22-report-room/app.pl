@@ -48,7 +48,7 @@ async sub watch ($job, $conn, $short) {
     --$job->{state}{waiting};
     $registration->remove;
     $timer->cancel if $timer && !$timer->is_ready;
-    die scalar $timer->failure if $timer && $timer->is_failed;
+    $timer->get if $timer && $timer->is_failed;
     return $finished;
 }
 
@@ -58,7 +58,6 @@ async sub stream ($scope, $send) {
     my $job = $current;
 
     await $send->({ type => 'sse.start', status => 200 });
-    return unless $conn->is_connected;
     my ($event, $data) = ('stale', 'This batch is no longer available.');
     if ($job && defined $id && $id == $job->{state}{id}) {
         await $send->({ type => 'sse.send', event => 'joined', data => "$id" });
@@ -112,6 +111,5 @@ async sub ($scope, $receive, $send) {
     }
     await $send->({ type => 'http.response.start', status => $status,
         headers => [['content-type', $type], ['cache-control', 'no-store']] });
-    await $send->({ type => 'http.response.body', body => $body, more => 0 })
-        if $conn->is_connected;
+    await $send->({ type => 'http.response.body', body => $body, more => 0 });
 };

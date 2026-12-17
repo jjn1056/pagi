@@ -363,8 +363,10 @@ The examples use C<on_ready> to tell the selector when input is ready.
 This leaves the receive result for exactly one reader. The loop calls
 C<get> when it handles the input. If the loop exits first, cleanup awaits
 the receive instead. An output failure can leave a server read waiting
-for input. Use C<abort> to wake it, then await the wrapper and report any
-second error separately.
+for input. If the scope is still live, use C<abort> to wake the read.
+Await the wrapper even if the client left. If a write failed because the
+client left and the input audit failed too, propagate the audit failure.
+When two independent operations fail, report both.
 
 Release the private timer and end observer whenever the loop exits.
 Only explicit cancellation of the handler cancels the pending receive.
@@ -466,15 +468,17 @@ If both complete together, the wrapper returns one event and saves
 the other for the next call. Once the HTTP response has started, the
 handler can read ticks and protocol events from the same C<$receive>.
 
-    use v5.26;
-    use warnings;
+An interrupted read or write fails at C<await>. The C<http.disconnect>
+event covers clean completion. The middleware uses C<on_disconnect>
+to log an interruption even when the handler is waiting on output.
+
+    use v5.40;
     use Future::AsyncAwait;
 
-    async sub forward_ticks {
-        my ($conn, $receive, $send) = @_;
-        while ($conn->is_connected) {
+    async sub forward_ticks ($receive, $send) {
+        while (1) {
             my $event = await $receive->();
-            last if $event->{type} eq 'http.disconnect' || !$conn->is_connected;
+            last if $event->{type} eq 'http.disconnect';
             next unless $event->{type} eq 'tick';
             await $send->({
                 type => 'http.response.body',

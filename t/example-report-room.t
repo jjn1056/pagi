@@ -99,6 +99,21 @@ subtest 'a middleware send can fail after disconnect' => sub {
     is $sent->[-1]{event}, 'result', 'no synthetic close';
 };
 
+subtest 'a lost POST reply does not cancel the accepted batch' => sub {
+    my $gate = Future->new;
+    my $conn = Local::Connection->new;
+    my $call = $app->({type => 'http', method => 'POST', path => '/run/sales',
+                       'pagi.connection' => $conn},
+        sub { die 'unexpected receive' },
+        sub { $_[0]{type} eq 'http.response.start' ? Future->done : $gate });
+    $conn->end;
+    $gate->fail("peer left\n", 'pagi.disconnected', 'client_closed');
+    is [$call->failure], ["peer left\n", 'pagi.disconnected', 'client_closed'];
+    ok !$ledger->is_ready, 'the worker still has a transaction';
+    like warnings { $ledger->done({rows => [{ticket => 101}]}) }, [qr/committed/];
+    is request('GET', '/state', 200)->{status}, 'committed';
+};
+
 subtest 'the worker observes rollback after everyone leaves' => sub {
     my $id = request('POST', '/run/fail', 202)->{id};
     my ($call, $conn) = viewer("/watch/$id");

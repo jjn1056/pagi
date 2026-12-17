@@ -9,6 +9,8 @@ Handles the WebSocket protocol:
 
 The receive already reports peer Close. No timer or cancellation helper
 is needed. A live `bye` requests one local Close with code 1000.
+If the transport breaks during an echo, the send can fail with
+`pagi.disconnected` before the next receive.
 
 ## Quick Start
 
@@ -48,4 +50,4 @@ ws.onopen = () => ws.send('Hello from browser!');
 ## Spec References
 
 - WebSocket scope & events – `PAGI::Spec::Www`
-- `websocket.disconnect`, `is_connected` – `PAGI::Spec::Www`, "Connection Object Interface"
+- `websocket.disconnect`, `pagi.disconnected` – `PAGI::Spec::Www`, "Connection Object Interface"

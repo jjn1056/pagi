@@ -13,8 +13,11 @@ can stop it. The loop checks the connection before starting new waits
 and when the selector wakes.
 
 On exit the loop releases its timer and end observer. The handler awaits
-any receive still in middleware. If output fails, it aborts the scope to
-wake a parked server read and reports any second failure separately.
+any receive still in middleware. If output fails while a server read is
+waiting, the handler aborts a still-live scope to wake the read. If the
+client left during a send and the input audit also failed, the audit
+failure reaches the caller. For two independent failures the handler
+reports the read error and propagates the original error.
 
 Requires Perl 5.40 or newer and `Future::Selector`. See the local [cpanfile](cpanfile).
 

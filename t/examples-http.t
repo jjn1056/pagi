@@ -31,7 +31,14 @@ sub response { events(@_)->[-1]{body} }
 subtest '03 echoes only a complete body' => sub {
     is response('03', {}, ''), 'No body provided';
     is response('03', {}, 'hel', 'lo'), 'You sent: hello';
-    is events('03', {}, 'hel', undef), [], 'no partial echo after disconnect';
+    like dies { events('03', {}, 'hel', undef) }, qr/incomplete/i,
+        'a clean end before the last body chunk is incomplete input';
+    my @reads = (Future->done({type => 'http.request', body => 'hel', more => 1}), Future->new);
+    my $last = $reads[-1];
+    my $call = $app{'03'}->({type => 'http'}, sub { shift @reads }, sub { die "partial echo" });
+    $last->fail("upload cut short\n", 'pagi.disconnected', 'client_closed');
+    is [$call->failure], ["upload cut short\n", 'pagi.disconnected', 'client_closed'],
+        'the transaction owner sees the failed read';
 };
 
 subtest 'HTTP responses that only need the scope never read a POST body' => sub {

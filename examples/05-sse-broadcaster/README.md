@@ -3,15 +3,13 @@
 Streams `text/event-stream` data by emitting:
 - `sse.start` (replaces `http.response.start` for SSE).
 - Multiple `sse.send` events with UTF-8 text payloads.
-- `sse.close` only when every event went: a stream cut short does not claim
-  to be complete.
+- `sse.close` after the last successful send.
 
 ## What if the client leaves?
 
-The handler lets the one-second pause finish, then checks `is_connected`
-before sending. If the client has gone, the handler returns without
-sending another event or closing the stream. Other clients can keep
-running during the pause.
+The handler lets the one-second pause finish. If the client left, the
+next send fails with `pagi.disconnected`. The handler stops there,
+so it never sends `sse.close` for a stream cut short.
 
 If the next tick could be minutes away, see [SSE endings](../21-sse-endings/README.md)
 for how to interrupt the timer on disconnect.

@@ -111,7 +111,7 @@ C<$receive> until one has C<< more >> false, accumulating as you go:
         my $body = '';
         while (1) {
             my $event = await $receive->();
-            return if $event->{type} eq 'http.disconnect';
+            die "Incomplete HTTP body\n" unless $event->{type} eq 'http.request';
             $body .= $event->{body} // '';
             last unless $event->{more};
         }
@@ -128,10 +128,51 @@ C<$receive> until one has C<< more >> false, accumulating as you go:
 
     $app;
 
-A disconnect leaves you with a partial body, so return without echoing it.
+A failed read stops the handler at C<< await $receive->() >>. Even a
+clean C<http.disconnect> can arrive before the body is complete, for
+example when another part of the application replied early. Neither
+outcome is permission to process a partial body. Only C<http.request>
+with C<more> false or absent completes it. Include its bytes first.
 The application decides how to interpret the raw body bytes. If the
 response doesn't depend on the body, you can reply without calling
 C<$receive>. The server handles any unread bytes.
+
+=head2 Rolling back an interrupted upload
+
+Suppose you append the bytes of an upload to an import in a database.
+The transaction belongs to this routine. Each database method returns
+a Future. The routine commits only after receiving the last chunk.
+
+    use v5.40;
+    use Future::AsyncAwait;
+
+    async sub import_upload ($db, $receive) {
+        await $db->begin_work;
+        try {
+            while (1) {
+                my $event = await $receive->();
+                die "Incomplete HTTP body\n" unless $event->{type} eq 'http.request';
+                my $bytes = $event->{body} // '';
+                await $db->append($bytes) if length $bytes;
+                last unless $event->{more};
+            }
+            await $db->commit;
+        } catch ($error) {
+            await $db->rollback;
+            die $error;
+        }
+    }
+
+If the client leaves halfway through, the next read fails. The handler
+awaits rollback and rethrows the error. If rollback itself fails, the
+caller sees that failure. Use your driver's transaction API and deadlines.
+Keeping a transaction open during a slow upload has a cost. For a large
+import you might stage the data before opening the transaction.
+
+A disconnect during C<commit> cannot tell you whether the database
+committed. A failed reply cannot undo a commit. For submissions a
+client might repeat, give the operation a stable identifier and check it
+before accepting a duplicate. See F<examples/22-report-room>.
 
 =head2 Streaming a response
 
@@ -142,9 +183,8 @@ last chunk. Use the same flag to pause only between chunks. Declaring
 C<< trailers => 1 >> on the start event lets you finish with an
 C<http.response.trailers> event.
 
-Await every send, including middleware work. Check the connection before
-sending a chunk and again when the send finishes, before starting the
-next pause or sending trailers. C<on_disconnect> takes care of logging.
+Await each send. If a body send fails, the handler never gets to the
+trailers. C<on_disconnect> observes the interruption independently.
 
     use v5.40;
     use Future::AsyncAwait;
@@ -166,8 +206,6 @@ next pause or sending trailers. C<on_disconnect> takes care of logging.
 
         my $chunks = 3;
         for my $n (1 .. $chunks) {
-            return unless $conn->is_connected;
-
             my $more = $n < $chunks ? 1 : 0;
             await $send->({
                 type => 'http.response.body',
@@ -175,7 +213,6 @@ next pause or sending trailers. C<on_disconnect> takes care of logging.
                 more => $more,
             });
 
-            return unless $conn->is_connected;
             await Future::IO->sleep(1) if $more;
         }
 
@@ -186,6 +223,28 @@ next pause or sending trailers. C<on_disconnect> takes care of logging.
     };
 
     $app;
+
+=head3 Is it worth checking the connection?
+
+Here we may spend the rest of one second asleep after the client
+leaves. Nothing else is waiting for that timer. The next send fails,
+so we can live with that delay. If you want to skip a pause when the
+server already knows the client has gone, use this line instead.
+
+    await Future::IO->sleep(1) if $more && $conn->is_connected;
+
+The check is a snapshot. The client can still leave during the pause
+or the send. Before generating an expensive chunk, you might choose
+C<< return unless $conn->is_connected >>. For an indefinite wait,
+arrange a wakeup. See L</Interrupting a long timer on disconnect>.
+
+=head3 Can I retry a failed chunk?
+
+A hundred CSV rows in one send could break halfway through a row.
+Even the whole chunk might have arrived before a middleware audit
+failed. You cannot tell where to restart from that failure. For a
+resumable download, let the client request a range of the same report.
+For a lookup you can safely repeat, see L</Retrying a read-only lookup>.
 
 =head2 UTF-8 round trips
 
@@ -232,11 +291,71 @@ The full example wraps this in an HTML page that also exercises the path and a
 form body. See the UTF-8 sections of L<PAGI::Spec::Www> and L<PAGI> for the
 complete rules.
 
+=head2 Handling one failure category
+
+Use L<Future/catch> when you know how to handle one particular failure.
+Suppose a report is ready and the viewer leaves during the download.
+The next affected C<$send> fails with C<pagi.disconnected>. If the
+report service lets the failure propagate, the caller can record the
+interruption. The same category covers a failed HTTP or SSE read.
+
+    use v5.40;
+    use Future::AsyncAwait;
+
+    async sub deliver_report ($report, $send) {
+        await $report->stream($send)->catch(
+            'pagi.disconnected' => async sub ($message, $category, $reason, @details) {
+                await $report->mark_interrupted($reason);
+            },
+        );
+    }
+
+C<catch> matches the category exactly. Its callback gets the message,
+the category and any details supplied by the operation. The outer
+C<await> waits for the handler too. If the record is saved, the caller
+sees success. If saving it fails, that failure reaches the caller.
+Other categories and failures without a category pass straight through.
+
+Use this form when the interruption is yours to handle. If the caller
+needs the failure to roll back a transaction, let it reach the caller.
+Keep cleanup needed on every exit outside this one handler.
+
+To log just this category and preserve the failure, pass the original
+arguments on to L<Future/fail>.
+
+    use Future;
+
+    await $report->stream($send)->catch(
+        'pagi.disconnected' => sub ($message, $category, $reason, @details) {
+            warn "Report interrupted: $reason\n";
+            return Future->fail($message, $category, $reason, @details);
+        },
+    );
+
+The caller gets the original message, category, reason and any extra
+details. See L</Catching an exception can turn failure into success>
+for why this matters in middleware.
+
+For a runnable example, see F<examples/21-sse-endings>. The handler
+recovers from C<feed.unavailable> on a single read. A failure sending
+the error event still reaches the caller.
+
 =head2 Retrying a read-only lookup
 
 Suppose you can quote a cached price when the catalog is offline. Each
 source returns a Future. In this application an unavailable source
 returns C<< Future->fail("catalog offline\n", 'offline') >>.
+
+With one fallback, let C<catch> return the cache lookup's Future.
+
+    my $price = await $catalog->price_for($sku)->catch(
+        offline => sub ($message, $category, @details) {
+            return $cache->price_for($sku);
+        },
+    );
+
+For several sources, a labelled block lets you check the connection
+before each attempt. Keep C<redo> in the same sub as its label.
 
     use v5.40;
     use Future::AsyncAwait;
@@ -282,7 +401,9 @@ reason to check between the writes that make up the order.
 
     What is the handler doing?         How does it notice the client left?
     Waiting for a WebSocket message    $receive delivers websocket.disconnect
-    Finishing a short wait             Check $conn->is_connected
+    Reading HTTP or SSE input         The receive fails with pagi.disconnected
+    Sending HTTP, SSE or WebSocket     The send fails with pagi.disconnected
+    Finishing a short wait             Let the next send report the interruption
     Waiting on a private subscription  Use $conn->on_end to wake the reader
     Waiting for input and a timer      Add $conn->end_future to the selector
 
@@ -399,10 +520,10 @@ On a B<WebSocket> or an B<SSE> scope the same object is present and means the
 same things, scoped to the session or the stream instead of a single response:
 C<on_complete> fires when a closing handshake finishes, when the stream ends,
 or when a refusal is fully written, and C<on_disconnect> fires on every
-abnormal ending. Awaiting the C<websocket.disconnect> / C<sse.disconnect> event
-remains the natural way for the receive loop itself to notice -- as the
-WebSocket echo does -- but anything that does not own the queue uses
-the object.
+abnormal ending. A WebSocket receive loop can use the close event.
+For SSE, C<sse.disconnect> reports a clean end. A peer departure fails
+the receive. Observers outside the loop can use the connection object
+without consuming input.
 
 The full connection-state interface (C<is_connected>, C<disconnect_reason>,
 C<disconnect_detail>, C<on_disconnect>, C<on_complete>, C<on_end>,
@@ -488,8 +609,8 @@ L<PAGI::Spec::Www/"Refusing the handshake">.
 I<Example: F<examples/05-sse-broadcaster>>
 
 Send three events a second apart. If the client leaves during a pause,
-the handler can wait for the rest of that second. Check the connection
-again before sending the event.
+the handler can wait for the rest of that second. The next send fails
+and the handler never reaches C<sse.close>.
 
     use v5.40;
     use Future::AsyncAwait;
@@ -497,7 +618,6 @@ again before sending the event.
 
     my $app = async sub ($scope, $receive, $send) {
         die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'sse';
-        my $conn = $scope->{'pagi.connection'};
         await $send->({type => 'sse.start', status => 200});
 
         my @events = (
@@ -507,12 +627,10 @@ again before sending the event.
         );
 
         for my $msg (@events) {
-            return unless $conn->is_connected;
             await Future::IO->sleep(1);
-            return unless $conn->is_connected;
             await $send->({ type => 'sse.send', %$msg });
         }
-        await $send->({ type => 'sse.close' }) if $conn->is_connected;
+        await $send->({ type => 'sse.close' });
     };
 
     $app;
@@ -744,6 +862,8 @@ resumes it when the buffer falls below the low mark.
             await $feed->cancel;
         } catch ($cleanup_error) {
             die $cleanup_error unless defined $error;
+            die $cleanup_error if $error isa Future::Exception
+                && $error->category eq 'pagi.disconnected';
             warn $cleanup_error;
         }
         die $error if defined $error;
@@ -755,7 +875,8 @@ Here the subscription buffers incoming updates in a bounded queue.
 C<next_event> returns a Future for the next update, or C<undef> at EOF.
 C<stop> wakes a pending reader with C<undef>. Remove the callbacks before
 awaiting C<cancel> so a later drain cannot resume a subscription during
-cleanup.
+cleanup. If the client leaves and cleanup fails, propagate the cleanup
+failure. Otherwise an ordinary departure can hide a broken subscription.
 
 The first C<$receive> on a GET would yield C<sse.request>. It tells us
 nothing about how long the client stays.
@@ -987,6 +1108,28 @@ IO::Async-based server such as PAGI::Server -- see its F<README.md> for how it
 could be made loop-agnostic with L<Future::IO>.
 
 =head1 MIDDLEWARE
+
+=head2 Catching an exception can turn failure into success
+
+Suppose an importer has already inserted a few rows when the next
+chunk takes the upload over the size limit. Your C<transaction>
+middleware commits on normal return and rolls back on an exception.
+Your C<handle_errors> middleware turns the size exception into an
+HTTP 413 response and returns normally.
+
+With the error handler inside the transaction, the client gets a 413
+and the database keeps the rows.
+
+    my $app = transaction(handle_errors($importer));
+
+Put the error handler outside so the transaction sees the exception,
+rolls back and rethrows it before the handler sends the 413.
+
+    my $app = handle_errors(transaction($importer));
+
+If you catch an exception to log it, clean up or roll back, rethrow it.
+Return normally only when you intend the caller to see success.
+L</Handling one failure category> shows both choices with C<catch>.
 
 =head2 Changing a response on its way out
 

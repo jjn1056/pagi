@@ -65,10 +65,16 @@ async sub app ($scope, $receive, $send) {
         $close = await $loop;
     } catch ($error) {
         if ($input) {
-            # Wake a parked read and report any second failure separately.
-            $conn->abort('output failed') unless $input->is_ready;
+            # A send and a read can fail together. Keep an independent
+            # middleware failure visible even when the peer has left.
+            $conn->abort('output failed') if $conn->is_connected && !$input->is_ready;
             try { await $input }
-            catch ($read_error) { warn $read_error }
+            catch ($read_error) {
+                die $read_error if $error isa Future::Exception
+                    && $error->category eq 'pagi.disconnected';
+                warn $read_error unless $read_error isa Future::Exception
+                    && $read_error->category eq 'pagi.disconnected';
+            }
         }
         die $error;
     }

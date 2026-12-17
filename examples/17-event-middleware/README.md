@@ -1,8 +1,11 @@
 # 17 – Event Middleware (delivering your own events through `$receive`)
 
-The middleware delivers `tick` alongside `http.request` and
-`http.disconnect`. The application awaits `$receive->()` and dispatches
-on `type`. Other layers inside the wrapper can log or transform ticks.
+The middleware adds `tick` events to the HTTP input stream. The
+application dispatches on `type`. A clean end delivers `http.disconnect`.
+An interruption fails the pending read or write with `pagi.disconnected`.
+The middleware logs the departure with `on_disconnect`, so it can
+observe the interruption without consuming input or catching the failure.
+
 When just the handler needs the source, [example 14](../14-periodic-events/README.md)
 shows a direct subscription.
 

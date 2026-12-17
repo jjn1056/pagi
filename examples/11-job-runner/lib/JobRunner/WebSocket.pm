@@ -27,7 +27,7 @@ sub handler {
         # Queue notifications can arrive during a receive. Keep each send
         # until middleware finishes with it, even when the browser leaves.
         my $id = ++$serial;
-        my (%pending, $sequence, $failure);
+        my (%pending, $sequence, @errors);
         add_queue_subscriber($id, sub ($event) {
             return unless $conn->is_connected;
             my $key = ++$sequence;
@@ -35,27 +35,33 @@ sub handler {
             $sent->on_ready(sub ($result) {
                 delete $pending{$key};
                 return unless $result->is_failed;
-                $failure //= scalar $result->failure;
+                # Keep the exception, including its category and details.
+                try { $result->get } catch ($e) { push @errors, $e }
                 $conn->abort('queue update failed') if $conn->is_connected;
             });
         });
 
-        my $error;
         try {
             await _send_full_state($send);
-            while ($conn->is_connected) {
+            while (1) {
                 my $event = await $receive->();
-                last if $event->{type} eq 'websocket.disconnect' || !$conn->is_connected;
+                last if $event->{type} eq 'websocket.disconnect';
                 await _handle_message($event->{text}, $send) if defined $event->{text};
             }
         } catch ($e) {
-            $error = $e;
+            push @errors, $e;
         }
         remove_queue_subscriber($id);
         await Future->wait_all(values %pending) if %pending;
-        warn $failure if defined $error && defined $failure;
-        die $error if defined $error;
-        die $failure if defined $failure;
+        return unless @errors;
+
+        # Several broadcasts can lose the same peer. Surface an independent
+        # failure first, even if the disconnect arrived before it.
+        my @other = grep { !($_ isa Future::Exception && $_->category eq 'pagi.disconnected') } @errors;
+        die $errors[0] unless @other;
+        my $primary = shift @other;
+        warn $_ for @other;
+        die $primary;
     };
 }
 

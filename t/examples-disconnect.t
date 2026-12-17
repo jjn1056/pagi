@@ -44,6 +44,7 @@ for my $id (qw(02 04 05 13 18 19 20 21)) {
     $apps{$id} = eval "package Example$id; do \$file" or die "$id: $@ $!";
 }
 
+my $late_send;
 my (@timers, @events, @queue, $input, $conn, $hold, $gate, @warnings);
 no warnings 'redefine';
 local *Future::IO::sleep = sub {
@@ -63,6 +64,7 @@ sub run_app {
     my ($id, $held, $query) = @_;
     @timers = @events = @queue = @warnings = ();
     $input = undef;
+    $late_send = undef;
     $hold = $held;
     $gate = Future->new;
     $conn = bless {}, 'Local::Connection';
@@ -71,6 +73,7 @@ sub run_app {
     return $apps{$id}->({type => $type, 'pagi.connection' => $conn, query_string => $query},
         sub { @queue ? Future->done(shift @queue) : ($input = Future->new) },
         sub {
+            return $late_send = Future->new unless $conn->is_connected;
             push @events, $_[0];
             return $hold && @events == $hold ? $gate : Future->done;
         });
@@ -99,7 +102,7 @@ subtest 'the mini-framework route owns the timer and suppresses a late reply' =>
     }
 };
 
-subtest '02 owns a wrapped data send and rechecks before trailers' => sub {
+subtest '02 waits for a wrapped send and skips trailers when the last body send fails' => sub {
     my $app = run_app('02', 2);
     is types(), [qw(http.response.start http.response.body)], 'first chunk without a request event';
     ok !$input, 'no request body read';
@@ -114,8 +117,8 @@ subtest '02 owns a wrapped data send and rechecks before trailers' => sub {
     is $events[-1]{more}, 0, 'the last data chunk ends the body';
     $conn->end;
     is \@warnings, ["Client left early: client_closed\n"], 'logs even while the send is pending';
-    $gate->done;
-    ok $app->is_done;
+    $gate->fail("peer left\n", 'pagi.disconnected', 'client_closed');
+    is [$app->failure], ["peer left\n", 'pagi.disconnected', 'client_closed'];
     is scalar @events, 4, 'no trailers';
 
     $app = run_app('02');
@@ -170,7 +173,7 @@ subtest '13 works with a transport that only reports buffered_amount' => sub {
 };
 
 for my $id (qw(02 05 13)) {
-    subtest "$id lets the short wait finish and sends nothing after disconnect" => sub {
+    subtest "$id disconnect during a short wait" => sub {
         my $app = run_app($id);
         tick() unless $id eq '02';  # HTTP sends the first chunk immediately.
         my $expected = $id eq '02' ? [qw(http.response.start http.response.body)]
@@ -180,8 +183,16 @@ for my $id (qw(02 05 13)) {
         $conn->end;
         ok !$timers[-1]->is_ready && !$app->is_ready, 'the current wait continues';
         tick() unless $timers[-1]->is_ready;
-        ok $app->is_done;
-        is types(), $expected, 'no more data or terminal event';
+        if ($id eq '13') {
+            ok $app->is_done;
+            is types(), $expected, 'flow control example stops before sampling again';
+        } else {
+            ok $late_send && !$app->is_ready, 'the application awaits the late send';
+            $late_send->fail("peer left\n", 'pagi.disconnected', $conn->disconnect_reason) if $late_send;
+            ok $app->is_failed, 'the first attempted send after the pause fails';
+            is [($app->failure)[1,2]], ['pagi.disconnected', 'client_closed'] if $app->is_failed;
+            is types(), $expected, 'no more output or terminal event';
+        }
     };
 }
 
@@ -256,6 +267,14 @@ for my $failure ('', 'tick', 'error', 'close', 'source') {
         else { is \@warnings, [] }
     };
 }
+subtest '21 a broken timer is not a feed outage' => sub {
+    my $app = run_app('21', 0, 'n=1&deadline=5');
+    $timers[1]->fail("clock failed\n", 'clock', 42);
+    is [$app->failure], ["clock failed\n", 'clock', 42], 'pass the original failure to the caller';
+    is types(), ['sse.start'], 'no recovery send';
+    ok $timers[0]->is_cancelled, 'deadline disarmed';
+};
+
 subtest '21 deadline interrupts idle wait' => sub {
     my $app = run_app('21', 0, 'deadline=2');
     $timers[0]->done;

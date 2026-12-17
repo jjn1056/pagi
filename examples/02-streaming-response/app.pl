@@ -27,8 +27,6 @@ async sub app ($scope, $receive, $send) {
 
     my $chunks = 3;
     for my $n (1 .. $chunks) {
-        return unless $conn->is_connected;
-
         my $more = $n < $chunks ? 1 : 0;
         await $send->({
             type => 'http.response.body',
@@ -36,7 +34,6 @@ async sub app ($scope, $receive, $send) {
             more => $more,
         });
 
-        return unless $conn->is_connected;
         await Future::IO->sleep(1) if $more;
     }
 

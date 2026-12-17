@@ -10,10 +10,12 @@ This example shows the extra bookkeeping with raw Futures. If a source
 can wait forever for a message, arrange for the subscription to wake its
 reader on disconnect. Otherwise the handler may never reach cleanup.
 
-On a source failure the application sends a friendly `error` event and closes if
-still connected. A failure sending a tick, the error event or the close
-propagates to the caller. There is no recovery send for a transport or
-middleware error. The handler disarms its deadline on every exit.
+Try `?n=5&fail=2` to see one tick followed by an `error` event. The simulated
+feed fails its second read with the category `feed.unavailable`. The
+`->catch` on that read handles just this category and awaits the error
+event before closing the stream. If the timer, middleware or any send
+fails, the failure reaches the caller. The handler disarms its deadline
+on every exit.
 
 ## Quick Start
 

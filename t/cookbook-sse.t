@@ -75,21 +75,19 @@ subtest 'Broadcasting events: a client that stays gets every event and the close
 subtest 'Broadcasting events: a client that leaves gets no more events and no close' => sub {
     my $app = recipe('Broadcasting events');
 
-    # The client leaves after the first event goes out.
-    my $gone = $loop->new_future;
-    my @receives = ({ type => 'sse.request', body => '', more => 0 });
-    my $receive = sub { @receives ? Future->done(shift @receives) : $gone };
-    my $conn = bless {}, 'Local::Subscriber';
     my @sent;
+    my $conn = bless {}, 'Local::Subscriber';
     my $send = sub {
+        return Future->fail("gone\n", 'pagi.disconnected', 'client_closed') if $conn->{gone};
         push @sent, $_[0];
         $conn->{gone} = 1 if $_[0]{type} eq 'sse.send';
-        $gone->done({ type => 'sse.disconnect', reason => 'client_closed' })
-            if $_[0]{type} eq 'sse.send' && !$gone->is_ready;
         return Future->done;
     };
-
-    $loop->await($app->({ type => 'sse', 'pagi.connection' => $conn }, $receive, $send));
+    no warnings 'redefine';
+    local *Future::IO::sleep = sub { Future->done };
+    my $call = $app->({type => 'sse', 'pagi.connection' => $conn}, sub { die 'unexpected read' }, $send);
+    ok $call->is_failed, 'the next send reports the interruption';
+    is [($call->failure)[1,2]], ['pagi.disconnected', 'client_closed'] if $call->is_failed;
 
     is([map { $_->{type} } @sent], ['sse.start', 'sse.send'],
         'one event, then nothing: no terminal event after the client left');
@@ -157,7 +155,7 @@ subtest 'a long interval owns only its timer' => sub {
     sub stop { my $read = $_[0]{read}; $read->done(undef) unless $read->is_ready }
     sub pause { ++$_[0]{paused} }
     sub resume { ++$_[0]{resumed} }
-    sub cancel { ++$_[0]{cancelled}; return Future->done }
+    sub cancel { ++$_[0]{cancelled}; return $_[0]{cleanup} // Future->done }
     package Local::Transport;
     sub on_high_water {
         $_[0]{high} = $_[1];
@@ -173,7 +171,7 @@ my ($feed, $update);
 sub subscribe_to_feed { $feed }
 sub next_update { $update }
 
-for my $exit (qw(audit idle eof)) {
+for my $exit (qw(audit idle eof cleanup)) {
     subtest "flow control retains the SSE subscription through $exit" => sub {
         my $app = recipe('Pausing a producer you do not control');
         my $conn = bless {}, 'Local::Subscriber';
@@ -190,7 +188,15 @@ for my $exit (qw(audit idle eof)) {
         $transport->{high}->();
         $transport->{low}->();
         is [$feed->{paused}, $feed->{resumed}], [1, 1];
-        if ($exit eq 'audit') {
+        if ($exit eq 'cleanup') {
+            $feed->{cleanup} = Future->new;
+            $conn->disconnect;
+            $audit->fail("peer left\n", 'pagi.disconnected', 'client_closed');
+            ok !$call->is_ready, 'cleanup still in progress';
+            is $transport, {}, 'the hooks are gone before cleanup';
+            $feed->{cleanup}->fail("cancel failed\n", 'subscription', 57);
+            is [$call->failure], ["cancel failed\n", 'subscription', 57];
+        } elsif ($exit eq 'audit') {
             $conn->disconnect;
             ok !$call->is_ready && !$feed->{cancelled};
             $audit->fail("audit failed\n");

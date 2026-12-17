@@ -15,6 +15,11 @@ this one.
 
 ## Requirements
 
+The disconnect examples target Core 0.7 and WWW 0.8. Check the versions
+your server advertises. With WWW 0.7 a send can succeed after a client
+leaves and an interrupted upload can end with a disconnect event.
+See [Upgrading](../lib/PAGI/Upgrading.pod) for both versions.
+
 Each example has a `cpanfile` listing its Perl version, modules and the
 reference server. To install the dependencies and run the
 [SSE broadcaster](05-sse-broadcaster/README.md), use these commands
@@ -37,9 +42,12 @@ browser. Run one SQLite transaction, close either of two live SSE streams
 and rejoin to see the result. The duplicate ticket case verifies rollback
 even after every viewer has left. DBI and DBD::SQLite are local to this example.
 
-Start with [05](05-sse-broadcaster/README.md). It lets a short pause
-finish and checks the connection before sending. [21](21-sse-endings/README.md)
-shows the extra work to interrupt a long timer promptly using raw Futures.
+Start with [02](02-streaming-response/README.md) for HTTP or
+[05](05-sse-broadcaster/README.md) for SSE. Both let a one-second pause
+finish. If the client left during the pause, the next send fails.
+[03](03-request-body/README.md) shows the other direction, an interrupted
+upload. [21](21-sse-endings/README.md) shows how to interrupt a long
+timer promptly using raw Futures.
 [14](14-periodic-events/README.md) gives each viewer a separate wait
 on a shared worker. [18](18-bidirectional-websocket/README.md)
 and [20](20-streaming-echo/README.md) show the harder case where a send
@@ -72,7 +80,7 @@ How you poke an example depends on its protocol:
 
 ## Example List
 1. `01-hello-http` - minimal HTTP response
-2. [02-streaming-response](02-streaming-response/README.md) - stream chunks and recheck the connection before trailers
+2. [02-streaming-response](02-streaming-response/README.md) - await each chunk before sending trailers
 3. `03-request-body` - reads multi-event request bodies
 4. [04-websocket-echo](04-websocket-echo/README.md) - echo text and bytes, then close once on `bye`
 5. [05-sse-broadcaster](05-sse-broadcaster/README.md) - send three events a second apart and close the stream
