@@ -9,7 +9,7 @@ PAGI::Spec - The base PAGI specification: application interface and core concept
 I<Note: code examples are illustrative; their style is a documentation
 convenience, not a requirement of the specification.>
 
-B<Version>: 0.6 (Draft)
+B<Version>: 0.7 (Draft)
 
 =head2 Introduction
 
@@ -101,11 +101,11 @@ C<pagi>: A hashref containing:
 
 =item -
 
-C<version> -- the core PAGI specification version, e.g. C<'0.6'>
+C<version> -- the core PAGI specification version, e.g. C<'0.7'>
 
 =item -
 
-C<spec_version> -- the protocol sub-spec version, e.g. C<'0.6'>. It may be
+C<spec_version> -- the protocol sub-spec version, e.g. C<'0.8'> for HTTP. It may be
 omitted only as permitted by that protocol specification; if omitted, use the
 protocol's documented default.
 
@@ -322,7 +322,7 @@ guidance.
 
 Applications B<must> throw an exception if the incoming C<<< scope->{type} >>> is not supported. This prevents the server from assuming a protocol is handled when it is not, and avoids ambiguity in multi-protocol deployments.
 
-Each application is expected to run for the duration of a connection and may remain alive briefly after disconnect to perform cleanup. The interface is:
+The server calls the application once per scope.
 
     use v5.24;
     use warnings;
@@ -357,7 +357,7 @@ C<$scope>: Hashref with connection metadata
 
 =item -
 
-C<$receive>: Coderef returning a C<Future> resolving to the next event
+C<$receive>: Coderef returning a C<Future> for the next event
 
 =item -
 
@@ -365,89 +365,111 @@ C<$send>: Coderef taking an event hashref and returning a C<Future>
 
 =back
 
-Each application is called per-connection, and remains active until the connection closes and cleanup completes.
+The application can continue working after the scope ends, for example
+to finish a transaction or release a subscription.
+
+=head3 Receive Completion Contract
+
+Every call to C<$receive> MUST return a Future, even after the scope ends.
+The protocol specifies whether the end is reported by an event or a
+failed Future. The server MUST settle every pending receive. A receive
+that has already delivered an event keeps that result.
+
+For HTTP and SSE, an abnormal end fails pending and later reads with
+C<pagi.disconnected>. WebSocket reports its Close through an event.
+See L<PAGI::Spec::Www/Meaning per scope>.
 
 =head3 Send Completion Contract
 
-Every call to C<$send> returns a Future. Successful resolution means the server
-is B<finished with the event>: it has validated it and consumed it -- including
-any application-owned resource whose lifetime is tied to that send -- and has
-either accepted the resulting output into its outbound processing path or
-discarded it because the connection had ended. The application may release such
-a resource after the Future resolves. Whether output was accepted or discarded
-is not reported by the Future; applications that care consult the protocol's
-disconnect event and any applicable connection-state object.
+Every call to C<$send> MUST return a Future. Success means the server
+has finished using the event and its resources and accepted the output
+for processing, subject to the protocol's rules for suppressing output.
+A server MAY keep the Future pending for flow control. Awaiting each
+send lets a slow client set the pace without blocking the Perl thread.
+This applies even when the server omits C<pagi.transport>.
 
-Resolution does B<not> mean that bytes have reached the network socket, an
-intermediary, or the client. It also does not mean that the complete response
-has been delivered.
+While the scope is active, validation and resource errors required by
+the protocol MUST fail the returned Future. After a clean end, unless
+the protocol specifies a sequencing error, the server MUST leave the
+payload untouched and resolve a new send successfully on a later turn
+of the event loop.
 
-A server MAY keep the Future pending to apply outbound flow control. Awaiting
-C<$send> is therefore the transport-independent mechanism by which an
-application self-paces; awaiting a pending send suspends the application
-coroutine, not the Perl thread. This contract applies whether or not the server
-provides the optional C<pagi.transport> introspection object described by the
-applicable protocol specification.
+A successful send does not acknowledge delivery. A failed send can
+also leave the peer with some or all of the bytes. The result alone
+gives the application no safe point from which to retry.
 
-A send Future still pending when the server detects that the connection -- or,
-on a multiplexed transport, this scope's stream -- has ended MUST settle
-promptly, as part of the server's disconnect processing, and MUST settle by
-resolving successfully once the server has stopped using the event and any
-application-owned resource it references. The server MUST NOT fail a pending
-send with a disconnect-derived error and MUST NOT cancel it. A send Future that
-has already settled is never rewritten: in particular, a send that failed for
-an event-validation or event-resource reason stays failed. Because an
-application must await every send (see L</Application Completion Contract>), a
-server that left a send Future pending across a disconnect would deadlock a
-conforming application; prompt settlement is what makes the required awaiting
-safe.
+On an abnormal end, including the loss of one stream on a multiplexed
+connection, the following rules apply to the affected scope.
 
-Before the connection closes, event-validation and event-resource failures
-required by the applicable protocol specification MUST fail the returned
-Future. After the connection has closed, however it ended, C<$send> instead
-performs no work: it neither delivers the event nor signals closure, and its
-Future MUST resolve successfully on a later turn of the event loop, never
-within the call to C<$send>. Were it already resolved, an application whose
-only waits are sends would never return to the event loop, and the scope's
-end, which the server delivers there, could never reach it. A protocol
-specification may instead make a send after the application's own terminal
-event an error, and may name other points after which sends are discarded
-the same way. Applications detect closure through the protocol's disconnect
-event and any applicable connection-state object.
+=over
 
-Applications SHOULD NOT cancel the Future returned by C<$send>; beyond what a
-protocol specification says (see L<PAGI::Spec::Www/"Sends Are Sequential">),
-the effect of cancelling one is unspecified. The exception is a send the
-server is discarding as above. Cancelling that Future has no effect on
-the server. These timing guarantees apply to the bare server send. A
-wrapper may still be awaiting its own work after the server consumes or
-discards the event. Neither successful completion nor a clean end proves
-that the peer received the bytes.
+=item * Already settled
+
+Keep the original result. Preserve independent failures, including
+validation errors and errors reading a resource.
+
+=item * Still pending
+
+Wake waits the server controls, including backpressure waits. Stop
+starting work for this send. The server MUST fail the first affected
+send and every other affected send as soon as it can safely release the
+resources each uses. A queued send MUST NOT begin consuming its payload.
+
+A worker already reading a file may finish that read. Discard the
+returned bytes and issue no further reads. The application may release
+the handle when the send settles. A pending receive MUST NOT wait for
+that worker.
+
+=item * Called after the abnormal end
+
+Return a Future immediately without consuming the payload. The Future
+MUST fail on a later turn of the event loop. This gives other work a
+turn even if the caller catches the failure and keeps sending.
+
+=back
+
+The server MUST NOT throw synchronously or cancel a Future to report a
+disconnect. For WWW scopes the failure is C<pagi.disconnected> with the
+scope's reason as its first detail. See
+L<PAGI::Spec::Www/"Interrupted I/O">. The protocol defines which sends
+are out of sequence while the scope is live or after a clean end.
+
+Applications SHOULD NOT cancel a send. Except where specified by the
+protocol, the effect on its output is unspecified. Cancelling the
+Future of a late send that would perform no work has no effect on the
+server.
+
+These rules cover the server's own callbacks. A wrapper that has
+received the last chunk can finish processing it. A wrapper awaiting
+an audit after a successful send still owes the caller the result of
+the audit. Neither should replace a settled operation's result with
+a later observation of connection state.
 
 =head3 Application Completion Contract
 
-B<The application's returned Future represents request completion.> When this Future resolves, the server considers the response finished and may close the connection, write access logs, or handle the next request.
+B<The returned Future represents the application's work.> The scope can
+end while the application is still running. Returning successfully
+cannot finish a response whose terminal event the application omitted.
+See L<PAGI::Spec::Www/Application Left a Response Incomplete>.
 
-Before successful completion an application B<MUST> await every send
-through the C<$send> it received. It may join concurrent sends. If one
-fails, allow the others to settle before cleanup. The server tracks the
-outer application Future through shutdown, subject to its deadline.
+An application MUST await every send through the C<$send> it received.
+It may join concurrent sends. If one fails, let the rest settle and check
+all their results before releasing resources. A routine client departure
+must not hide an independent write, audit or cleanup error. The server
+retains the application Future through cleanup, subject to its shutdown
+deadline.
 
-    # CORRECT: await all sends
-    async sub app {
-        my ($scope, $receive, $send) = @_;
+    use v5.40;
+    use Future::AsyncAwait;
+
+    async sub app ($scope, $receive, $send) {
         await $send->({ type => 'http.response.start', status => 200, headers => [] });
         await $send->({ type => 'http.response.body', body => 'Hello' });
     }
 
-    # WRONG: send not awaited, app Future resolves before send completes
-    async sub app {
-        my ($scope, $receive, $send) = @_;
-        $send->({ type => 'http.response.body', body => 'Hello' })->retain;
-        return;  # App Future resolves immediately, send may not complete!
-    }
-
-Work scheduled via C<<< ->retain >>> or other fire-and-forget patterns will race with connection cleanup and produce undefined behavior. The server has no visibility into retained Futures - they exist outside the application's Future tree.
+A detached send such as C<< $send->($event)->retain >> can still be
+using resources when the application returns. The server can only
+follow work attached to the application's Future.
 
 B<The value the Future resolves to is inert.> Completion is signalled by the
 Future resolving, errors by it failing, and every client-visible result by
@@ -535,36 +557,29 @@ L<Lifespan|PAGI::Spec::Lifespan>
 
 =head3 Middleware
 
-PAGI middleware wraps an application:
+Middleware can pass a modified scope to the inner application and
+await its completion.
 
-    use v5.24;
-    use warnings;
+    use v5.40;
     use Future::AsyncAwait;
 
-    sub middleware {
-        my ($app) = @_;
-        return async sub {
-            my ($scope, $receive, $send) = @_;
-            my $modified_scope = { %$scope };
-            $modified_scope->{custom} = 1;
-
-            my $result = eval { await $app->($modified_scope, $receive, $send) };
-            if (my $error = $@) {
-                # Middleware MUST propagate exceptions clearly without silently swallowing them.
-                # Optionally, middleware can log or handle the error explicitly before rethrowing.
-                warn "Middleware encountered an application error: $error";
-                die $error;
-            }
-            return $result;
+    sub middleware ($app) {
+        return async sub ($scope, $receive, $send) {
+            my $inner = { %$scope, custom => 1 };
+            await $app->($inner, $receive, $send);
         };
     }
 
-A middleware propagates the inner application's B<Future> -- its completion and
-any exception -- not a value. The C<return> hands the inner application's
-resolution outward so completion and errors flow unchanged; the resolved value
-itself is inert (see L</Application Completion Contract>). A middleware that
-needs to observe or rewrite the response does so by wrapping C<$send> or
-C<$receive>, never by reading the return value.
+The inner application's failure reaches the caller. Its success value
+is inert (see L</Application Completion Contract>). To observe or
+rewrite an event, wrap C<$send> or C<$receive>.
+
+If middleware catches an exception to log it, clean up or roll back,
+it should rethrow the original exception. Returning normally tells the
+caller the operation succeeded. Place a handler that converts an
+exception into a response outside any transaction that must see that
+exception to roll back. See
+L<PAGI::Cookbook/Catching an exception can turn failure into success>.
 
 When middleware promises an audit as part of a send, the Future it
 returns B<MUST> include both the downstream send and the audit.
@@ -583,9 +598,10 @@ returns B<MUST> include both the downstream send and the audit.
     }
 
 The HTTP chunk, SSE event or WebSocket frame may already have reached
-the peer when the audit fails. The caller can handle the failure or
-propagate it. Middleware B<MUST NOT> start a second response after
-headers have been committed.
+the peer when the audit fails. That example records successful sends.
+To record every attempt, run the audit on the failure path too.
+Middleware B<MUST NOT> start a second response after headers have
+been committed.
 
 A receive wrapper can await work between receiving an event and handing
 it to the application.
@@ -643,36 +659,17 @@ and sending it.
 
 =head3 Cancellation and Disconnects
 
-If the server detects client-driven cancellation (e.g., HTTP/2 resets or WebSocket disconnects), it B<must> deliver the appropriate disconnect event to the application:
+When a scope ends, settle the server's pending I/O according to
+L</Receive Completion Contract> and L</Send Completion Contract>.
+Record the outcome before resuming either caller. Either direction may
+settle first. An exception, return or further call from the first
+continuation MUST NOT strand the other direction.
 
-=over
+For a WWW application, C<is_connected> can save unnecessary work.
+It cannot guarantee that a subsequent operation will succeed. A handler
+waiting only on a subscription needs its own wakeup. Use C<on_end>
+to wake a private reader or C<end_future> to wait for the end directly.
 
-=item -
-
-HTTP: C<<< { type => 'http.disconnect' } >>>
-
-=item -
-
-WebSocket: C<<< { type => 'websocket.disconnect' } >>>
-
-=item -
-
-SSE: C<<< { type => 'sse.disconnect' } >>>
-
-=item -
-
-Other protocols: see their respective specifications for the canonical event name.
-
-=back
-
-Every receive Future already pending when the server detects the
-disconnect B<must> be resolved with that disconnect event, however many are
-pending: the event reports the scope's end, so no waiting receive is left
-behind.
-
-After a short wait, a WWW application can check C<is_connected> before
-starting more work. If the wait could last indefinitely or the application
-needs to stop promptly, use C<on_end> to wake a private reader or timer.
 Ending a scope B<must not> by itself cancel the application Future.
 The application owns the work it accepts. It can stop waiting for a
 shared report while the worker that accepted the job still observes
@@ -708,10 +705,9 @@ application Future.
 
 Extra fields in events B<must not> cause errors -- this supports forward-compatible upgrades.
 
-The post-close behaviour of C<$send> is defined in L</Send Completion
-Contract>: it is a successful no-op and does not report closure. Applications
-use the protocol's disconnect event and the C<pagi.connection> state
-object instead.
+Applications can handle a particular failure category with L<Future/catch>.
+See L<PAGI::Cookbook/Handling one failure category> for examples of
+recovering and propagating the original failure.
 
 =head3 Extensions
 
@@ -736,6 +732,13 @@ Byte content (e.g., body payloads) must be passed as Perl scalars B<without> the
 =head2 Version History
 
 =over
+
+=item -
+
+0.7 (Draft) specifies receive completion and requires interrupted and
+late sends to fail on abnormal scope termination. A late send still
+yields to the event loop. Pending operations settle independently and
+the application owns its cleanup.
 
 =item -
 

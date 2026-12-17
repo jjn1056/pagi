@@ -6,7 +6,7 @@ PAGI::Spec::Www - PAGI message formats for HTTP, WebSocket, and SSE
 
 =head1 HTTP, WebSocket & SSE PAGI Message Format
 
-B<Version>: 0.7 (Draft)
+B<Version>: 0.8 (Draft)
 
 The HTTP, WebSocket & SSE PAGI sub-specification defines how HTTP/1.1, HTTP/2, WebSocket, and Server-Sent Events (SSE) connections are transported within PAGI.
 
@@ -15,6 +15,13 @@ It is designed to be a superset of the PSGI specification and specifies how to t
 =head2 Spec Versions
 
 =over
+
+=item -
+
+C<0.8> requires PAGI core 0.7. On an abnormal end, HTTP and SSE
+receives and all three protocols' sends fail with C<pagi.disconnected>.
+Clean ends keep their existing events. WebSocket receives keep their
+close codes and reasons. See L</"Interrupted I/O"> and L<PAGI::Upgrading>.
 
 =item -
 
@@ -318,31 +325,43 @@ Check for key existence before assuming middleware ran
 
 =back
 
+=head2 Interrupted I/O
+
+On an abnormal end, the server MUST fail every pending and subsequent
+HTTP and SSE receive, and every affected send on HTTP, SSE and
+WebSocket. This includes the first call, even if the server has buffered
+input, and a call after the server released the HTTP/2 stream. A reset
+affects only its own stream.
+
+The server reports the failure through the returned Future.
+
+    Future->fail("Client left\n", 'pagi.disconnected', $reason)
+
+The message is for people. The category MUST be C<pagi.disconnected>.
+The first detail MUST equal this scope's C<disconnect_reason>. See
+L</Standard Disconnect Reasons>. Callers may inspect C<failure> on a
+failed Future. C<await> raises a L<Future::Exception>. To handle one
+category, use L<Future/catch>. See L<PAGI::Cookbook/Handling one failure category>.
+
+A late send fails on a later turn of the event loop. A late receive
+may fail immediately. Neither callback may throw synchronously or cancel
+the Future to report an interruption. For in-flight work and resource
+ownership see L<PAGI::Spec/Send Completion Contract>.
+
 =head2 Connection State
 
-The C<pagi.connection> scope key provides a mechanism for applications to detect client disconnection B<without consuming messages from the receive queue>. This addresses a fundamental limitation where checking for disconnect via C<receive()> consumes whatever the scope's queue holds next -- request body on an C<http> scope, C<websocket.connect> or a message on a C<websocket> scope, C<sse.request> on an C<sse> scope.
+Use C<< $scope->{'pagi.connection'} >> to observe the end without
+reading input. Middleware that calls C<$receive> to check for a
+disconnect can take a request chunk or WebSocket message away from the
+application. A passive observer leaves the queue alone.
 
-=head3 The Problem
+    $conn->on_disconnect(sub ($reason, $detail) {
+        record_interruption($reason);
+    });
 
-In PAGI's pull-based receive model, the only way to learn that a client has
-disconnected by using C<$receive> alone is to consume the next event:
-
-    my $message = await $receive->();
-    if ($message->{type} eq 'http.disconnect') {
-        # Client is gone - but if it wasn't a disconnect, that data is lost!
-    }
-
-On an C<http> scope the event consumed may be request body. On a
-C<websocket> scope it may be C<websocket.connect> or a message; on an
-C<sse> scope it may be C<sse.request>. In every case a component that does
-not own the receive queue -- a response object, a middleware, a framework
-helper -- cannot check for a disconnect without stealing an event from the
-code that does. And after a normally completed refusal (see L</Meaning per
-scope>) no disconnect event is ever delivered, so a receive-based watcher
-has no terminal condition.
-
-The connection state object solves this with synchronous, non-destructive
-checks and callbacks, on every C<http>, C<websocket>, and C<sse> scope.
+To wait for either outcome, use C<< my $reason = await $conn->end_future >>.
+A clean end gives C<undef>. A handler that owes the client a response
+must not wait for its own completion.
 
 =head3 Connection Object Interface
 
@@ -353,21 +372,9 @@ across keep-alive requests or HTTP/2 streams. Every accessor and method in
 this section is REQUIRED; a server that omits any of them is not conforming.
 For compatibility with older servers, see L<PAGI::Upgrading>.
 
-The object reports two distinct ways a request can end, through B<separate>
-callbacks, so an application never has to disambiguate them:
-
-=over 4
-
-=item *
-
-An B<abnormal disconnect> -- the client goes away, a timeout fires, or an error
-occurs -- B<while the application is still working>.
-
-=item *
-
-The request B<completing successfully> -- the response was fully delivered.
-
-=back
+The scope ends cleanly when the server finishes its output or completes
+the WebSocket closing handshake. A client leaving early, a timeout or
+an error can end it abnormally. See L</Meaning per scope>.
 
 Each scope has exactly one outcome. Use C<on_disconnect> for an abnormal
 end, C<on_complete> for a clean end, or C<on_end> for either. You can
@@ -378,9 +385,14 @@ L<PAGI::Cookbook/Detecting client disconnect>.
 
 Servers MUST provide:
 
-B<C<is_connected()>> - Returns true while the connection is open, false once it has closed (for any reason).
+B<C<is_connected()>> - Returns true while this scope is active and false after either ending.
 
     my $connected = $conn->is_connected;  # Boolean, synchronous
+
+This is a snapshot of what the server knows. Check it before starting
+expensive work that only this client needs. The client can leave between
+the check and the next C<$send> or C<$receive>. A true result cannot
+guarantee either operation will succeed.
 
 B<C<disconnect_reason()>> - Returns the abnormal-disconnect reason string (see L</Standard Disconnect Reasons>), or C<undef> if the connection is still open or completed normally.
 
@@ -454,19 +466,16 @@ C<on_complete> and C<on_end> are delivered under the B<same> rule: no terminal
 callback -- C<on_disconnect>, C<on_complete>, or C<on_end> -- is invoked
 synchronously within an application's call into C<$send> or C<$receive>, and
 each is still delivered on the event loop even if the transport is torn down
-first. Emitting the terminal event -- C<http.response.body> with C<< more => 0 >>,
-a C<file>/C<fh> body, the final trailers, C<sse.close>, or the completed
-WebSocket closing handshake -- sets the synchronous fact C<response_complete()>
-to true at once, but does B<not> synchronously invoke C<on_complete> or
-C<on_end>. They are delivered on the event loop once the end has happened,
-whether the handler is still running or has returned; a server MUST NOT hold
-a terminal callback until the application returns, since an application may
-await its own scope's end. An
-application MUST NOT sequence code on the assumption that a completion callback
-has already run when its terminal send resolves: it reads C<response_complete()>
-for the synchronous fact, and uses the callback only for work indifferent to
-whether it runs before or after the handler unwinds. C<pagi.transport>
-callbacks carry no such deferral guarantee.
+first. Once the server finishes the terminal output or completes a
+WebSocket closing handshake, it sets C<response_complete()> to true
+immediately. Queuing the final event alone cannot set that flag.
+The server defers the callbacks registered with C<on_complete> and
+C<on_end> to the event loop. A server MUST NOT wait for the application
+to return before delivering them. An application may be awaiting its
+own scope's end. An application MUST NOT assume a callback has already
+run when its terminal send resolves. Read C<response_complete()> for
+the synchronous fact. C<pagi.transport> callbacks carry no such deferral
+guarantee.
 
 This governs callback delivery only. Separately, a receive that the
 application's own terminal send resolves (a receive pending when it sends
@@ -572,9 +581,8 @@ starts, including middleware, resource cleanup and any pending writes.
 Observe their results even after disconnect. Give dependencies their
 own deadlines. See L<PAGI::Spec/Application Completion Contract>.
 
-C<is_connected> can prevent the next operation. If a one-second delay is
-acceptable, let the timer finish and check C<is_connected> before sending.
-For a longer wait, use C<on_end> if you need to release resources promptly.
+A short timer may simply finish. The next send will report an abnormal
+end. For a longer wait, use C<on_end> if you need to release resources promptly.
 If a subscription can wait forever for the next message, its owner needs
 to arrange a wakeup so the handler can reach cleanup even on a quiet feed.
 See L<PAGI::Cookbook/Broadcasting events> and L<PAGI::Cookbook/Detecting client disconnect>.
@@ -594,10 +602,9 @@ value; it is not awaitable and MUST NOT wait for an in-flight write to
 drain, since that write may be blocked by the peer. The server MUST then
 follow L</State Transition Order> exactly as for a transport-detected
 abnormal end: mark the scope abnormal with the standard token C<app_abort>
-and record C<$detail>, if given, as C<disconnect_detail>; resolve
-C<disconnect_future>; invoke C<on_disconnect> callbacks; then settle pending
-receives with the scope's disconnect event and pending sends successfully;
-and treat later sends as post-close no-ops. C<on_complete> does not fire. The
+and record C<$detail>, if given, as C<disconnect_detail>. Notify observers
+and settle outstanding I/O under L</State Transition Order>. Subsequent
+I/O follows L</"Interrupted I/O">. C<on_complete> does not fire. The
 server MUST NOT log an incomplete-response or no-response error for an
 aborted scope. C<abort> after either terminal outcome is a no-op that
 preserves that outcome. It is valid on every scope, before or after
@@ -843,28 +850,21 @@ Invoke active C<on_disconnect> callbacks in registration order, each with C<($re
 
 =item 5.
 
-Deliver the scope's disconnect event: append C<http.disconnect>,
-C<websocket.disconnect>, or C<sse.disconnect> as the scope type requires
-to the receive queue, and if a receive Future is already pending, resolve
-it with that event. (A completed refusal delivers none; see L</Meaning per
-scope>.)
+Fail every pending HTTP and SSE receive with the recorded reason.
+For WebSocket deliver C<websocket.disconnect> with its close metadata.
 
 =item 6.
 
-Settle any send Future still pending for this scope, per the Send Completion
-Contract in L<PAGI::Spec> (it resolves successfully)
+Wake blocked sends and fail interrupted sends as each reaches a safe
+stopping point. See L<PAGI::Spec/Send Completion Contract>.
 
 =back
 
-Steps 5 and 6 MAY be performed in either order, but both MUST happen after
-step 4.
-
-An application coroutine resumed by step 5 or step 6 therefore always
-observes the transition already complete: C<is_connected()> returns false,
-C<disconnect_reason()> returns the reason, and any registered
-C<on_disconnect> callbacks have been invoked or scheduled. Awaiting C<$send>
-or C<$receive> and then consulting the connection state is race-free by
-construction.
+Steps 5 and 6 may run in either order. Perform or schedule steps 3 and
+4 first, subject to the deferral rule below. Any caller resumed by the
+end MUST already see the terminal state and reason. One caller returning,
+throwing or calling back into the server MUST NOT prevent settlement in
+the other direction.
 
 Alongside this order, C<end_future()> resolves at step 3 and C<on_end>
 callbacks are invoked at step 4, both carrying the same reason token as
@@ -923,11 +923,19 @@ stays C<undef> — and SHOULD log the exception at error level as an
 operational event. The server MAY close the connection afterwards rather
 than reuse it; the delivered response is unaffected either way.
 
-If the scope has already ended abnormally and the application's Future
-subsequently fails with an exception, the server SHOULD log that exception
-at error level. This applies to HTTP, SSE and WebSocket, including scopes
-ended by C<abort>. The server MUST preserve the recorded outcome and MUST NOT
-attempt further protocol recovery for that scope because of the exception.
+An ordinary client departure needs no error response. If the application
+Future fails with category C<pagi.disconnected>, its first detail is
+C<client_closed> and this scope's C<disconnect_reason> is also
+C<client_closed>, the server MUST treat it as an ordinary departure.
+It MUST NOT generate an error response or report an application error
+solely for that departure. Never classify an error by its message or a
+WebSocket peer's free-text reason.
+
+Independent failures MUST remain observable, including a failed audit,
+rollback or unsubscribe after the client left. The server SHOULD log those failures
+at error level and MUST preserve the scope's original outcome without
+attempting further protocol recovery. Preserve diagnostics for timeouts,
+limits, shutdown and transport errors.
 
 =head3 Meaning per scope
 
@@ -973,9 +981,9 @@ incomplete response (see L</Application Left a Response Incomplete>).
 C<response_started> reports acceptance of the start event, not that headers
 reached the wire; it is also set for server-generated responses. A clean end
 means the server finished its output processing, not that the client
-received anything. A resolved terminal send is not by itself proof of a
-clean end: the Send Completion Contract in L<PAGI::Spec> also covers an
-event discarded after the connection ended.
+received anything. Validating or queuing the final event does not end the
+scope. A receive waiting for the end stays pending until the output
+actually completes, the scope ends abnormally or new input arrives.
 
 Receiving a peer Close frame advances the closing handshake; it does not
 alone establish a clean end. Sending C<websocket.close> likewise initiates
@@ -999,30 +1007,24 @@ handshake requires the peer's Close, C<on_complete> does not fire on the
 application's own C<websocket.close> until the handshake completes: a cooperative
 peer completes it promptly, a silent peer yields C<close_timeout>.
 
-B<Agreement with disconnect events.> Where a scope delivers a disconnect
-receive event for a server-reported abnormal end (C<http.disconnect> carries
-no reason; C<websocket.disconnect> and C<sse.disconnect> carry one), the
-event's C<reason> and the object's C<disconnect_reason> MUST be the same
-token. This does not apply to the free-text reason from a peer's Close
-frame, which is not a server lifetime reason and is never overwritten. A
-normally completed refusal is a clean end and delivers no disconnect event of
-its own; a receive after it reports the end, as the next paragraph says.
+B<Agreement with disconnect events.> A server-generated
+C<websocket.disconnect> reporting an abnormal end MUST carry the
+recorded reason token. A peer's Close reason is free text. Preserve it even when
+a later transport error ends the handshake.
 
-B<Receiving after the scope's end.> A C<$receive> call made after the scope
-has ended reports the end; it never invents data and never invents a
-failure. After an abnormal end, pending and later receives resolve with the
-scope's disconnect event (see L<PAGI::Spec/"Cancellation and Disconnects">).
-After a clean end the application itself produced with nothing left to
-deliver -- a completed refusal of a WebSocket handshake or an SSE stream, or
-C<sse.close> -- they resolve with the scope's end as well: C<sse.disconnect>
-with no C<reason> on an C<sse> scope, and C<http.disconnect> after a WebSocket
-refusal, which was an HTTP exchange on that scope. (An accepted WebSocket's
-own C<websocket.close> starts a closing handshake, and C<websocket.disconnect>
-arrives when it completes.) A server MAY bound how many receives it answers
-this way on one scope, as a guard against a receive loop that never checks
-for the end, failing the receive once its documented bound is exceeded; the
-bound and its default are the server's to choose and document. Frameworks
-observe C<on_complete>.
+B<Receiving after the scope's end.> A clean end wakes all pending
+receives and answers later calls. HTTP returns exactly
+C<< { type => 'http.disconnect' } >>. SSE returns exactly
+C<< { type => 'sse.disconnect' } >> after C<sse.close> or a completed
+refusal. A completed HTTP refusal on a WebSocket scope returns
+C<< { type => 'http.disconnect' } >>. A refusal queues no extra event.
+An established WebSocket reports C<websocket.disconnect>.
+
+An abnormal end fails HTTP and SSE reads under L</"Interrupted I/O">.
+WebSocket keeps its disconnect event. The server MAY document and
+enforce a per-scope cap on repeated terminal B<events> by failing
+further calls. This cap excludes reads already waiting at the end and
+MUST NOT replace a C<pagi.disconnected> failure.
 
 B<Cancelling a receive.> An application MAY cancel a pending receive.
 
@@ -1037,8 +1039,12 @@ an event following cancellation.
 Applications that intend to continue consuming input SHOULD retain their
 pending receive across other asynchronous events, such as timers.
 
-B<Observing the end of a scope.> A receive loop on an accepted WebSocket
-gets C<websocket.disconnect> on every ending. Code outside the loop can
+B<Observing the end of a scope.> To count interrupted uploads, record
+whether the reader received its final request event. A client can leave
+after the whole upload arrived. C<on_disconnect> alone cannot tell
+these cases apart.
+
+A receive loop on an accepted WebSocket gets C<websocket.disconnect> on every ending. Code outside the loop can
 register C<on_end> once for either outcome, including a completed refusal
 or an C<abort>. Use C<on_complete> or C<on_disconnect> when only one
 outcome matters. C<end_future> observes both outcomes, while
@@ -1057,21 +1063,16 @@ to end cleanly from the application's side, and it is an explicit event.
 
 =head3 Example: Basic Connection Check
 
-    use v5.24;
-    use warnings;
+    use v5.40;
     use Future::AsyncAwait;
 
-    async sub handler {
-        my ($scope, $receive, $send) = @_;
+    async sub handler ($scope, $receive, $send) {
         my $conn = $scope->{'pagi.connection'};
 
         # Check before expensive work
         return unless $conn->is_connected;
 
         my $result = await expensive_operation();
-
-        # Check again before responding
-        return unless $conn->is_connected;
 
         await $send->({ type => 'http.response.start', status => 200, headers => [] });
         await $send->({ type => 'http.response.body', body => $result, more => 0 });
@@ -1082,8 +1083,7 @@ to end cleanly from the application's side, and it is an explicit event.
 Use C<on_end> when the same observer needs to record either outcome.
 A clean end supplies an undefined reason.
 
-    $conn->on_end(sub {
-        my ($reason) = @_;
+    $conn->on_end(sub ($reason, $detail) {
         log_info(defined $reason ? "Request interrupted: $reason" : "Response complete");
     });
 
@@ -1095,14 +1095,14 @@ Closing the connection alone does not mean the file is safe to remove.
 
 Each route supplies its own source, subscription or lookup. A bounded
 read can finish. A subscription that can wait forever needs a wakeup.
-The examples check the connection after each read because terminal
-state can become visible before the notification runs.
+Use the state check before an expensive read. A send can still fail if
+the client leaves during that read.
 
 B<Streaming HTTP.> For a GET, borrow a source returning a Future of
 bytes, or C<undef> at EOF. Its owner releases it. Awaiting the whole
 send lets a slow client set the pace. A failed send unwinds without
 claiming completion. If declaring trailers, check again after the last
-body send before sending them.
+body send only if building the trailers is expensive.
 
     use v5.40;
     use Future::AsyncAwait;
@@ -1116,7 +1116,7 @@ body send before sending them.
 
         while ($conn->is_connected) {
             my $bytes = await $source->next_chunk;
-            last unless $conn->is_connected && defined $bytes;
+            last unless defined $bytes;
             await $send->({ type => 'http.response.body', body => $bytes, more => 1 });
         }
         await $send->({ type => 'http.response.body', body => '', more => 0 })
@@ -1124,8 +1124,8 @@ body send before sending them.
     }
 
 B<Server-sent events.> The handler owns this subscription. A pending
-read stops even on a quiet feed. Await unsubscribe on every exit,
-preserving the first failure if cleanup also fails. Here C<stop>
+read stops even on a quiet feed. Await unsubscribe on every exit.
+Report a cleanup failure even if the viewer has already left. Here C<stop>
 synchronously asks a private subscription to finish. It clears the
 pending read before waking it with C<undef> because that can resume the
 handler immediately. C<unsubscribe> performs asynchronous cleanup.
@@ -1136,25 +1136,26 @@ handler immediately. C<unsubscribe> performs asynchronous cleanup.
     async sub stream_events ($scope, $send, $feed) {
         my $conn = $scope->{'pagi.connection'};
         my $registration = $conn->on_end(sub { $feed->stop });
-        my $ok = eval {
-            await $send->({ type => 'sse.start', status => 200 }) if $conn->is_connected;
+        my $error;
+        try {
+            await $send->({ type => 'sse.start', status => 200 });
             while ($conn->is_connected) {
                 my $text = await $feed->next_text;
-                last unless $conn->is_connected && defined $text;
+                last unless defined $text;
                 await $send->({ type => 'sse.send', data => $text });
             }
             await $send->({ type => 'sse.close' }) if $conn->is_connected;
-            1;
-        };
-        my $error = $@;
+        } catch ($e) { $error = $e }
+
         $registration->remove;
-        my $released = eval { await $feed->unsubscribe; 1 };
-        my $cleanup_error = $@;
-        if (!$ok) {
-            warn $cleanup_error unless $released;
-            die $error;
+        try { await $feed->unsubscribe }
+        catch ($cleanup) {
+            die $cleanup unless defined $error;
+            die $cleanup if $error isa Future::Exception
+                && $error->category eq 'pagi.disconnected';
+            warn $cleanup;
         }
-        die $cleanup_error unless $released;
+        die $error if defined $error;
     }
 
 B<WebSocket.> A plain echo only needs C<$receive> and C<$send>.
@@ -1169,19 +1170,18 @@ Here the bounded quote lookup can finish after disconnect. This handler alone de
         return unless $first->{type} eq 'websocket.connect';
         await $send->({ type => 'websocket.accept' });
 
-        while ($conn->is_connected) {
+        while (1) {
             my $frame = await $receive->();
             return if $frame->{type} eq 'websocket.disconnect';
             my $text = $frame->{text};
             if (defined $text && $text eq 'bye') {
-                await $send->({ type => 'websocket.close', code => 1000 })
-                    if $conn->is_connected;
+                await $send->({ type => 'websocket.close', code => 1000 });
                 return;
             }
             if (defined $text && $text eq 'quote') {
+                return unless $conn->is_connected;
                 $text = await $lookup->();
             }
-            return unless $conn->is_connected;
             my %payload = defined $text ? (text => $text) : (bytes => $frame->{bytes});
             await $send->({ type => 'websocket.send', %payload });
         }
@@ -1205,7 +1205,6 @@ release an unclaimed event.
             type => 'http.response.start', status => 200,
             headers => [['content-type', 'application/octet-stream']],
         });
-        return unless $conn->is_connected;
         await $send->({ type => 'http.response.body', body => $event, more => 0 });
     }
 
@@ -1300,11 +1299,11 @@ C<type> (String) -- C<"http">
 
 =item -
 
-C<< $scope->{pagi}{version} >> (String) -- The PAGI core spec version (e.g. C<'0.6'>)
+C<< $scope->{pagi}{version} >> (String) -- The PAGI core spec version (e.g. C<'0.7'>)
 
 =item -
 
-C<< $scope->{pagi}{spec_version} >> (String) -- The version of this HTTP sub-specification (e.g. C<'0.6'>). Optional; if omitted, assume C<'0.1'>.
+C<< $scope->{pagi}{spec_version} >> (String) -- The version of this HTTP sub-specification (e.g. C<'0.8'>). Optional; if omitted, assume C<'0.1'>.
 
 =item -
 
@@ -1424,6 +1423,24 @@ C<path>, so a rule written against C<raw_path> can be bypassed.
 
 PAGI differs from ASGI here: in ASGI, C<path> includes C<root_path>. A PAGI
 C<path> never does.
+
+=head3 Complete request bodies
+
+A reader promising a complete body MUST see a final C<http.request>
+or C<sse.request> for its scope, with C<more> false or omitted. Include
+the bytes on that event. An empty chunk with C<more> true is not EOF.
+A server MUST NOT invent a final chunk on reset, shutdown or wakeup.
+
+A clean early response can end the scope before the reader has all
+the bytes. In that case the reader MUST report incomplete input.
+When a receive fails, the reader MUST propagate that failure on the
+affected read. Returning a partial body as a success, ending an iterator
+silently or postponing the failure until the next call can let a caller
+commit a partial import.
+
+A body reader that already received the final event can report EOF
+locally without calling C<$receive> again. A further raw receive after
+an abnormal end still fails.
 
 =head3 Request - C<receive> event
 
@@ -1607,10 +1624,8 @@ outcome.
 
 =item -
 
-The failed Future is the application's notification of the failure; an
-application that does not await its send Futures forfeits per-send failure
-notification, and delivery problems then surface only through the
-connection-state callbacks and disconnect events.
+Await the send to observe resource errors. A connection callback
+cannot report a failed file read on a connection that stayed open.
 
 =item -
 
@@ -1891,8 +1906,8 @@ failed to assert.
 MUST report the abnormal end on the C<pagi.connection> object: fire
 C<on_disconnect> with reason C<server_error>. C<on_complete> MUST NOT fire
 -- the response was not fully delivered (see L</Connection State>). The
-scope's disconnect event carries the same token; on an accepted WebSocket
-it is C<websocket.disconnect> with code C<1011> and reason C<server_error>.
+scope's interrupted operations carry that token. An accepted WebSocket
+also receives C<websocket.disconnect> with code C<1011> and reason C<server_error>.
 
 =item -
 
@@ -1906,16 +1921,10 @@ ended with its own disconnect reason. If the application fails, see
 L</Exceptions after the scope ends>.
 
 B<The application side of the same rule.> An application that stops early
-because its client disconnected B<MUST NOT> send the terminal event to
-"tidy up": it did not produce the whole representation, so it may not assert
-that it did. Its C<$send> would be a successful no-op in that state
-(see L</Disconnected Client - sending after disconnect>), but the assertion
-would still be false to every intermediary in the C<$send> chain, and an
-application that aborts for some other reason -- a failed backend, say --
-may not yet be inside the post-disconnect no-op guarantee at all, in which
-case a live client receives a terminal marker over a truncated body. The
-absence of the terminal event B<is> the signal that the response stopped
-short; that is what makes it distinguishable from one that completed.
+B<MUST NOT> send the terminal event to tidy up. Middleware could see
+the terminal event before the server rejects it. If a backend failed
+while the client was still connected, the same mistake could deliver
+a truncated body as complete.
 
 B<Every producer is bound, not only the server.> The prohibition on
 synthesizing terminal framing applies to B<anything that emits response
@@ -2109,12 +2118,11 @@ An application MAY issue a C<$send> before an earlier send on the same scope has
 resolved, so concurrent producers -- a WebSocket handler's replies and its
 broadcasts, an SSE stream's events and a timer's -- need not queue their sends
 themselves. A server MUST accept such a send and MUST process a scope's sends
-in the order the application called C<$send>: the client receives each send's
-output whole and in that order, and a later send never overtakes or discards
-an earlier one. B<Whole> means one send's output is never interleaved with
-another's: the data frames of one WebSocket message are not interleaved with
-another message's, and the bytes of an HTTP body or SSE send are contiguous
-within its stream. Output the server generates itself, such as a keepalive,
+in the order the application called C<$send>. A later send never overtakes
+or discards an earlier one. The server MUST NOT interleave the output of
+two sends. The frames of one WebSocket message stay together and the
+bytes of an HTTP body or SSE send are contiguous within its stream.
+A disconnect can still interrupt an event partway through. Output the server generates itself, such as a keepalive,
 may fall between two sends; on a WebSocket it may also be a control frame
 between the frames of one message, as RFC 6455 section 5.4 allows. The scope's terminal event (see L</Application Left a Response
 Incomplete>), including C<http.response.trailers> and a C<file> or C<fh>
@@ -2125,7 +2133,7 @@ C<fh> on a pipe that never reaches end of file, say -- therefore holds the
 trailers behind it back for good: they are never sent.
 
 Each send's Future settles per the Send Completion Contract in L<PAGI::Spec>,
-and the application still awaits every send it issues. A server validates
+and the application still awaits every send it issues. On a live scope a server validates
 each send when C<$send> is called, against the scope's state as left by every
 earlier call, pending or not -- so a send issued after the application's own
 C<websocket.close> or C<sse.close> is out of sequence even while the close is
@@ -2139,47 +2147,18 @@ unspecified.
 
 =head3 Disconnected Client - sending after disconnect
 
-If the client disconnects or cancels the connection, servers MUST send an explicit C<http.disconnect> event to the application and update the connection state (see L</Connection State>).
-
-A subsequent C<$send> is a B<no-op>: it neither delivers data nor raises, and its Future resolves on a later turn of the event loop (Send Completion Contract in L<PAGI::Spec>). Applications therefore detect disconnection through the C<http.disconnect> event or the C<pagi.connection> connection-state object (see L</Connection State>) -- PAGI's non-destructive, race-friendly mechanism for exactly this -- rather than by inspecting the result of C<$send>.
-
-A send already B<in flight> when the disconnect is detected is not an error
-either: it settles by resolving successfully, per the Send Completion
-Contract in L<PAGI::Spec>. The application resumes from its await, observes
-the disconnect through C<pagi.connection> (already updated -- see L</State
-Transition Order>), and stops or cleans up as it chooses.
-
-Applications MUST gracefully handle disconnect events by:
-
-=over
-
-=item -
-
-Immediately halting unnecessary processing upon disconnect
-
-=item -
-
-Optionally sending minimal final acknowledgment messages
-
-=item -
-
-Executing asynchronous cleanup of resources as necessary.
-
-=back
+The first send interrupted by an abnormal end fails under
+L</"Interrupted I/O">. This includes queued output, files, filehandles
+and trailers. Await the send before releasing any borrowed resource.
+Some or all of the event may already have reached the peer. Do not
+retry the event on the strength of the failure alone.
 
 =head3 Disconnect - C<receive> event
 
-Sent to the application if receive is called after a response has been sent or after the HTTP connection has been closed.
-
-Keys:
-
-=over
-
-=item -
-
-C<type> -- C<"http.disconnect">
-
-=back
+A pending or later receive after clean HTTP completion returns
+C<< { type => 'http.disconnect' } >>. The event has no C<reason> key.
+An interrupted upload fails at C<< await $receive->() >>. See
+L</Complete request bodies>.
 
 =head2 WebSocket
 
@@ -2195,11 +2174,11 @@ C<type> (String) -- C<"websocket">
 
 =item -
 
-C<< $scope->{pagi}{version} >> (String) -- The PAGI core spec version (e.g. C<'0.6'>)
+C<< $scope->{pagi}{version} >> (String) -- The PAGI core spec version (e.g. C<'0.7'>)
 
 =item -
 
-C<< $scope->{pagi}{spec_version} >> (String) -- The version of this WebSocket sub-specification (e.g. C<'0.6'>). Optional; if omitted, assume C<'0.1'>.
+C<< $scope->{pagi}{spec_version} >> (String) -- The version of this WebSocket sub-specification (e.g. C<'0.8'>). Optional; if omitted, assume C<'0.1'>.
 
 =item -
 
@@ -2461,10 +2440,9 @@ L</"Refusing the handshake">) delivers none of its own. An C<abort> on an accept
 sends no Close frame -- the server ends the transport -- and delivers this event
 with code C<1006> and reason C<app_abort>.
 
-Once this event has been delivered the scope is over, and a further
-C<receive()> resolves with the same C<websocket.disconnect> again. The event
-reports the scope's terminal state rather than delivering a message, so it is
-never consumed by one reader and lost to another.
+A further C<receive()> returns the same C<websocket.disconnect>,
+subject to the optional limit on repeated events in L</Meaning per scope>.
+One reader cannot consume the event and leave another waiting.
 
 The C<code> carries the RFC 6455 close code and C<reason> supplements it with a
 standard token (see L</Standard Disconnect Reasons>), so an application can branch
@@ -2529,25 +2507,16 @@ peer-supplied text as data.
 
 =head4 Disconnected Client - sending after disconnect
 
-How a C<$send> behaves after closure depends on who closed. After the
-B<transport> closed -- the peer disconnected, a timeout fired, the server is
-shutting down -- or once the server has sent a Close of its own, in reply to
-the peer's or on shutdown (RFC 6455 section 5.5.1 allows no data after a
-Close), a C<$send> is a
-B<no-op>: it neither delivers data nor raises, because the application may
-race the disconnect through no fault of its own, and its Future resolves on
-a later turn of the event loop, as after the connection has closed (Send
-Completion Contract in L<PAGI::Spec>). Applications detect a closed WebSocket
-through the C<websocket.disconnect> event delivered to C<$receive>. A send the
-B<application itself> issues after its own C<websocket.close> is a
-programming error and the server MUST fail its C<$send> Future -- the
-application cannot race itself. A send issued before the close and still
-pending is processed first (see L</Sends Are Sequential>).
+An abnormal end takes precedence over any subsequent send. Pending
+and later sends follow L</"Interrupted I/O">. Receives still deliver
+C<websocket.disconnect> and its close metadata.
 
-A send already B<in flight> when the transport closes settles per the Send
-Completion Contract in L<PAGI::Spec>: it resolves successfully; the
-application learns of the closure from the C<websocket.disconnect> event,
-not from the send.
+While the handshake is closing, a send after the application's own
+C<websocket.close> is a sequencing error. The server MUST fail its
+Future. Process earlier sends first. Once the server has sent its
+own Close in reply to the peer, sends racing that Close produce no
+output and resolve successfully on a later turn. A clean handshake
+keeps that behavior. Never turn a clean close into a peer failure.
 
 =head4 Close - C<send> event
 
@@ -2786,16 +2755,30 @@ C<more> (Int, default C<0>) -- C<1> if more body data is forthcoming, otherwise 
 
 For GET requests (no body), a single C<sse.request> event with empty body and C<<< more => 0 >>> is returned.
 
-B<Example (POST SSE with htmx/datastar):>
+This POST handler reports the size of a bounded upload in bytes.
+An interrupted upload fails before the stream starts. See
+L</Complete request bodies>.
 
-    my $event = await $receive->();
-    if ($event->{type} eq 'sse.request') {
-        my $body = $event->{body};
-        # Parse JSON body, extract query parameters, etc.
+    use v5.40;
+    use Future::AsyncAwait;
+
+    async sub read_sse_body ($receive) {
+        my $body = '';
+        while (1) {
+            my $event = await $receive->();
+            die "Incomplete SSE body\n" unless $event->{type} eq 'sse.request';
+            $body .= $event->{body} // '';
+            return $body unless $event->{more};
+        }
     }
 
-    await $send->({ type => 'sse.start', status => 200 });
-    # ... send SSE events based on POST body ...
+    async sub post_sse ($scope, $receive, $send) {
+        my $body = await read_sse_body($receive);
+        my $bytes = length $body;
+        await $send->({ type => 'sse.start', status => 200 });
+        await $send->({ type => 'sse.send', event => 'bytes', data => "$bytes" });
+        await $send->({ type => 'sse.close' });
+    }
 
 =head3 Start SSE - C<send> event
 
@@ -3013,21 +2996,23 @@ C<type> -- C<"sse.close">
 C<reason> (String, optional) -- A server-side reason for logging, metrics, or
 tracing (for example C<"job_complete">). The SSE wire protocol has no close frame,
 so C<reason> is B<never transmitted to the client>; it is server-side metadata
-only, surfaced through the same channels as the C<sse.disconnect> reason. To convey
+only. It does not set C<disconnect_reason>. To convey
 anything to the client -- including "stop reconnecting" -- send an ordinary
 C<sse.send> event before closing and use an HTTP C<204> (or C<retry:>) on the
 client's next connection.
 
 =back
 
-An C<sse.send>, C<sse.comment>, or C<sse.keepalive> issued after C<sse.close> on
-the same scope B<MUST> raise -- the stream is closed; one issued before it and
-still pending is processed first (see L</Sends Are Sequential>). A C<$receive>
-call, pending or later, resolves with C<sse.disconnect> carrying no C<reason>:
-the scope ended cleanly (see L</"Meaning per scope">). C<sse.close> is
-B<idempotent>: a second C<sse.close> is ignored. C<sse.close> does not by itself
-stop the client reconnecting; that is governed by the response to the client's
-next connection, not by the close of the current stream.
+An C<sse.send>, C<sse.comment> or C<sse.keepalive> issued after
+C<sse.close> MUST return a failed Future. A send issued before it and
+still pending is processed first (see L</Sends Are Sequential>).
+C<sse.close> is idempotent. If the close finishes cleanly, a pending
+or later receive returns C<sse.disconnect> without a C<reason>. If the
+scope ends abnormally, L</"Interrupted I/O"> applies to all sends,
+including another C<sse.close>, and to receives.
+
+The client may reconnect after C<sse.close>. The response to its next
+connection determines whether it keeps trying.
 
 Unlike C<websocket.close>, C<sse.close> carries B<no> code or client-visible
 reason: WebSocket has an RFC 6455 close frame to carry them, while SSE has no such
@@ -3043,54 +3028,14 @@ as what it is, an incomplete response, rather than as a completed one.
 
 =head3 SSE Disconnect - C<receive> event
 
-Sent to the application when the client disconnects at any point after the
-C<sse> scope was dispatched, whether or not C<sse.start> has been sent, and
-when the server shuts down a started event stream. A normally completed
-refusal (see L</"Refusing the stream">) delivers no C<sse.disconnect> of its
-own; a receive after it resolves with one carrying no C<reason> (see
-L</"Meaning per scope">).
+After a successful C<sse.close> or a completed HTTP refusal, a pending
+or later receive returns C<< { type => 'sse.disconnect' } >>. The event
+has no C<reason> key. A second reader can observe the same end.
 
-Once this event has been delivered the scope is over, and a further
-C<receive()> resolves with the same C<sse.disconnect> again. The event reports
-the scope's terminal state rather than delivering a message, so it is never
-consumed by one reader and lost to another.
-
-=over
-
-=item -
-
-C<type> -- C<"sse.disconnect">
-
-=item -
-
-C<reason> (String) -- Standard reason string from L</Standard Disconnect Reasons>.
-Absent when the event reports a clean end the application produced (a
-receive after C<sse.close> or after a completed refusal; see
-L</"Meaning per scope">).
-
-=back
-
-B<Common reasons:>
-
-=over 4
-
-=item C<client_closed>
-
-Client closed the connection
-
-=item C<write_error>
-
-Failed to write to the socket (keepalive or event)
-
-=item C<write_timeout>
-
-Send timeout exceeded
-
-=item C<server_shutdown>
-
-Server shut down the stream
-
-=back
+On an abnormal end, both reads and writes fail under L</"Interrupted I/O">,
+including before C<sse.start>, during POST input and after the last
+C<sse.request>. To observe the reason without reading, use
+C<on_disconnect> or await C<end_future>.
 
 =head2 Transport Flow Control
 
@@ -3367,6 +3312,13 @@ C<root_path>: Unicode path string matching C<SCRIPT_NAME>
 =head2 Version History
 
 =over
+
+=item -
+
+C<0.8> (Draft) requires Core 0.7. Interrupted HTTP and SSE reads and
+interrupted WWW writes fail with the scope's recorded reason. WebSocket
+reads retain close metadata. Clean HTTP and SSE ends retain their
+reasonless events. See L<PAGI::Upgrading>.
 
 =item -
 
