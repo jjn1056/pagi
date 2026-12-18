@@ -1,13 +1,9 @@
-use strict;
-use warnings;
+use v5.40;
 use Future::AsyncAwait;
 use Future::IO;
 
-async sub app {
-    my ($scope, $receive, $send) = @_;
-
+async sub app ($scope, $receive, $send) {
     die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'sse';
-    my $conn = $scope->{'pagi.connection'};
 
     await $send->({
         type    => 'sse.start',
@@ -22,16 +18,12 @@ async sub app {
     );
 
     for my $msg (@events) {
-        # The sleep stands in for an expensive lookup just for this subscriber.
-        # If they disconnect, cancel the wait because no one needs the result.
-        await $conn->cancel_on_end(sub { Future::IO->sleep(1) });
-        return unless $conn->is_connected;
+        await Future::IO->sleep(1);
         await $send->({ type => 'sse.send', %$msg });
     }
 
-    # A finite stream ends with sse.close, sent only to a client that is
-    # still there: a stream cut short does not claim to be complete.
-    await $send->({ type => 'sse.close' }) if $conn->is_connected;
+    # Only a complete stream gets a close event.
+    await $send->({ type => 'sse.close' });
 }
 
-\&app;  # Return coderef when loaded via do
+\&app;

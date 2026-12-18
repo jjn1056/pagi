@@ -1,10 +1,10 @@
-use v5.26;
+use v5.40;
+use Future;
 use Future::AsyncAwait;
 use Future::IO;
 use Future::Selector;
 
-async sub app {
-    my ($scope, $receive, $send) = @_;
+async sub app ($scope, $receive, $send) {
     die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'http';
     my $conn = $scope->{'pagi.connection'};
 
@@ -16,58 +16,79 @@ async sub app {
 
     my ($total, $count, $buffer) = (0, 0, '');
 
-    return unless $conn->is_connected;
-
+    my $end = $conn->end_future;
     my ($input, $tick);
     my $loop = (async sub {
         my $selector = Future::Selector->new;
+        $selector->add(data => 'end', f => $end);
+        my %ready;
         my $n = 0;
-        $selector->add(data => 'input', f => $input = $receive->());
-        $selector->add(data => 'tick', f => $tick = Future::IO->sleep(1));
 
         while ($conn->is_connected) {
-            my %ready = await $selector->select;
+            unless ($input) {
+                $input = $receive->();
+                # Let the loop or cleanup collect the receive's result exactly once.
+                my $signal = $input->new;
+                $input->on_ready(sub { $signal->done });
+                $selector->add(data => 'input', f => $signal);
+            }
+            $selector->add(data => 'tick', f => $tick = Future::IO->sleep(1)) unless $tick;
+
+            # Handle one event per turn, input first when both are ready.
+            %ready = await $selector->select unless %ready;
             last unless $conn->is_connected;
 
-            # EOF takes precedence if a timer is ready in the same batch.
-            if ($ready{input}) {
-                my $event = $input->get;
-                return 0 if $event->{type} eq 'http.disconnect';
+            if (delete $ready{input}) {
+                my $received = $input;
+                undef $input;
+                my $event = $received->get;
+                die "Incomplete HTTP body\n" unless $event->{type} eq 'http.request';
                 $buffer .= $event->{body} // '';
-                while ($conn->is_connected && $buffer =~ s/\A\s*(-?\d+)\s*\n//) {
+                while ($buffer =~ s/\A\s*(-?\d+)\s*\n//) {
                     my $number = $1;
                     $total += $number;
                     ++$count;
                     await $send->({ type => 'http.response.body', body => "got $number, total $total\n", more => 1 });
+                    return 0 unless $conn->is_connected;
                 }
-                last unless $event->{more} && $conn->is_connected;
-                $selector->add(data => 'input', f => $input = $receive->());
+                return 1 unless $event->{more};
             }
-
-            if ($ready{tick} && $conn->is_connected) {
+            elsif (delete $ready{tick}) {
+                undef $tick;
                 ++$n;
                 await $send->({ type => 'http.response.body', body => "tick $n: $count numbers so far\n", more => 1 });
-                last unless $conn->is_connected;
-                $selector->add(data => 'tick', f => $tick = Future::IO->sleep(1));
             }
         }
-        return 1;
+        return 0;
     })->();
 
-    # The loop owns both waits. Release them on success, failure or cancellation.
+    # Only cancelling the handler cancels a receive still in middleware.
+    $loop->on_cancel(sub { $input->cancel if $input });
     $loop->on_ready(sub {
-        $input->cancel if $input && !$input->is_ready;
-        $tick->cancel if $tick && !$tick->is_ready;
+        $end->cancel;
+        $tick->cancel if $tick;
     });
 
-    return unless await $loop;
-    # Input may have failed during the last send, before the peer left.
-    $input->get if $input && $input->is_failed;
-    unless ($conn->is_connected) {
-        warn "running total stopped after $count numbers: " . $conn->disconnect_reason . "\n";
-        return;
+    my $eof;
+    try {
+        $eof = await $loop;
+    } catch ($error) {
+        if ($input) {
+            # A send and a read can fail together. Keep an independent
+            # middleware failure visible even when the peer has left.
+            $conn->abort('output failed') if $conn->is_connected && !$input->is_ready;
+            try { await $input }
+            catch ($read_error) {
+                die $read_error if $error isa Future::Exception
+                    && $error->category eq 'pagi.disconnected';
+                warn $read_error unless $read_error isa Future::Exception
+                    && $read_error->category eq 'pagi.disconnected';
+            }
+        }
+        die $error;
     }
-    await $send->({ type => 'http.response.body', body => "done: $count numbers, total $total\n", more => 0 });
+    await $input if $input;
+    await $send->({ type => 'http.response.body', body => "done: $count numbers, total $total\n", more => 0 }) if $eof;
 }
 
 \&app;

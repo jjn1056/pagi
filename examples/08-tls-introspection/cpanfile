@@ -1,4 +1,4 @@
-requires 'perl', '5.024';
+requires 'perl', '5.040';
 requires 'Future::AsyncAwait';
 requires 'IO::Async::SSL', '0.25';
 requires 'IO::Socket::SSL', '2.074';

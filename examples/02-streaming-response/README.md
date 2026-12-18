@@ -2,10 +2,14 @@
 
 Shows how to:
 - Start streaming immediately without reading the request body.
-- Send multiple `http.response.body` chunks with `more => 1`.
+- Use `$more` to pause between chunks and mark the final chunk with `more => 0`.
 - Emit `http.response.trailers` when `trailers => 1` was advertised.
-- Cancel only the sleep. Await each chunk and recheck after the final body
-  before sending trailers.
+- Log early departures with `on_disconnect`, even during a pause.
+
+If the client leaves during a pause, the handler can afford to wait
+out that second. The next `await $send->(...)` fails with
+`pagi.disconnected` and the handler never reaches the trailers.
+For a wait that could last minutes, see [SSE endings](../21-sse-endings/README.md).
 
 ## Quick Start
 
@@ -26,10 +30,10 @@ curl -N http://localhost:5000/
 # => Chunk 2
 # => Chunk 3
 
-# Test disconnect handling - press Ctrl+C during streaming
+# Press Ctrl+C after the first chunk, during the one-second pause.
 curl -N http://localhost:5000/
-# (press Ctrl+C: the server logs "Client left early: client_closed"
-#  and sends no end of body or trailer)
+# The app logs "Client left early: client_closed", lets the pause finish
+# and stops at the next send.
 ```
 
 ## Spec References

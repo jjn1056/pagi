@@ -1,13 +1,11 @@
 #!/usr/bin/env perl
-use strict;
-use warnings;
+use v5.40;
 use IO::Async::Loop;
 use Future::IO::Impl::IOAsync;   # we embed, so WE wire the Future::IO backend
 use Future::AsyncAwait;
 use PAGI::Server;
 
-my $app = async sub {
-    my ($scope, $receive, $send) = @_;
+my $app = async sub ($scope, $receive, $send) {
     die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'http';
     await $send->({
         type    => 'http.response.start',

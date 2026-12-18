@@ -1,6 +1,6 @@
 # Run this example with the reference server:
 #   pagi-server app.pl --port 5014
-requires 'perl', '5.026';
+requires 'perl', '5.040';
 requires 'Future';
 requires 'Future::AsyncAwait', '0.66';
 requires 'Future::IO';

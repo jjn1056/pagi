@@ -1,17 +1,28 @@
 # 20 – Streaming Echo (an HTTP body in and out at once)
 
-Upload one number per line. The server replies with the running total and sends progress ticks. EOF stops the timer. A tick already in flight finishes before the summary.
+Upload one number per line. The server replies with the running total and sends progress ticks. The final request event stops the timer. A tick already in flight finishes before the summary.
 
-One `Future::Selector` watches one receive and one timer. Incoming traffic
+A client that drops the connection halfway through a line causes a failed
+receive. Only a final `http.request` lets the handler send a total.
+
+The raw Future example uses one selector for input, the timer and scope end. Incoming traffic
 leaves the timer running. Ticks leave the receive running, even if middleware
 has taken a message off the wire and is still processing it. Each result
 is consumed once before that source is registered again.
 
-When both are ready the loop handles input first. EOF stops further
-ticks, including a tick ready in that same batch. One loop awaits every
-send and releases pending waits on exit. Errors reach the caller.
+Each turn handles one event. If input and a tick are both ready, input
+goes first. EOF stops the loop before it sends the queued tick. One
+upload chunk can hold several lines, so the handler checks the connection
+after each echo before sending another line or the final total.
 
-Requires Perl 5.26 or newer and `Future::Selector`. See the local [cpanfile](cpanfile).
+On exit the loop releases its timer and end observer. The handler awaits
+any receive still in middleware. If output fails while a server read is
+waiting, the handler aborts a still-live scope to wake the read. If the
+client left during a send and the input audit also failed, the audit
+failure reaches the caller. For two independent failures the handler
+reports the read error and propagates the original error.
+
+Requires Perl 5.40 or newer and `Future::Selector`. See the local [cpanfile](cpanfile).
 
 ## Quick Start
 
@@ -47,7 +58,6 @@ perl examples/20-streaming-echo/client.pl 5020
 # (the timings vary a little: a fourth tick can land just as the upload ends)
 
 perl examples/20-streaming-echo/client.pl 5020 leave   # hangs up after "10"
-# the server logs: running total stopped after 2 numbers: client_closed
 ```
 
 `curl` works too, but over HTTP/1.1 it prints the replies in bursts, each time

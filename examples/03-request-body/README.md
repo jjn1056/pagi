@@ -2,7 +2,14 @@
 
 Reads all `http.request` events, concatenates the body, and echoes it back. Demonstrates:
 - Looping over `http.request` events with `more` handling.
+- Including the bytes on the last event, even when it omits `more`.
+- Letting an interrupted read fail before the app can echo a partial body.
 - Building a response that reflects information from the request.
+
+A clean `http.disconnect` can mean that another layer finished the
+response early. The handler needs a complete upload, so it treats
+that event as incomplete input. A lost connection fails the receive
+itself with `pagi.disconnected`.
 
 ## Quick Start
 

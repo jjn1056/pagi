@@ -1,5 +1,4 @@
-use strict;
-use warnings;
+use v5.40;
 use utf8;
 use Future::AsyncAwait;
 use Encode qw(decode_utf8 encode_utf8);
@@ -27,45 +26,39 @@ use Encode qw(decode_utf8 encode_utf8);
 #
 # =============================================================================
 
-my $app = async sub {
-    my ($scope, $receive, $send) = @_;
-
+my $app = async sub ($scope, $receive, $send) {
     die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'http';
 
-    my $echo = '';
-    my $source = '';
-    
-    # 1. PATH: Check for /echo/{value}
+    my ($echo, $source);
     if ($scope->{path} =~ m{^/echo/(.+)$}) {
         $echo = $1;  # Already decoded per PAGI spec
         $source = 'path';
     }
-    # 2. QUERY STRING: ?text={value}
-    elsif (($scope->{query_string} // '') =~ /text=([^&]*)/) {
-        $echo = _uri_decode($1);
+    elsif (defined($echo = _form_text($scope->{query_string} // ''))) {
         $source = 'query string';
     }
-    # 3. POST BODY: text={value}
     elsif ($scope->{method} eq 'POST') {
         my $body = '';
         while (1) {
             my $event = await $receive->();
-            return if $event->{type} eq 'http.disconnect';
+            die "Incomplete HTTP body\n" unless $event->{type} eq 'http.request';
             $body .= $event->{body} // '';
             last unless $event->{more};
         }
-        if ($body =~ /text=(.*)/) {
-            $echo = _uri_decode($1);
-            $source = 'POST body';
-        }
+        $echo = _form_text($body);
+        $source = 'POST body';
     }
-    
+
     # Build echo section
     my $echo_section = '';
     if (length $echo) {
         my $chars = length($echo);
         my $bytes = length(encode_utf8($echo));
         my $codepoints = join ' ', map { sprintf 'U+%04X', ord($_) } split //, $echo;
+        # Count the original characters, then quote the text for the page.
+        $echo =~ s/&/&amp;/g;
+        $echo =~ s/</&lt;/g;
+        $echo =~ s/>/&gt;/g;
         $echo_section = <<"ECHO";
 <div style="background: #e8f5e9; padding: 1em; margin: 1em 0; border-radius: 4px;">
   <h2>Echo (from $source):</h2>
@@ -129,17 +122,15 @@ HTML
     });
 };
 
-sub _uri_decode {
-    my ($str) = @_;
-
-    $str =~ s/\+/ /g;
+sub _form_text ($fields) {
+    return unless $fields =~ /(?:^|&)text=([^&]*)/;
+    my $str = $1;
+    $str =~ tr/+/ /;
     $str =~ s/%([0-9A-Fa-f]{2})/chr(hex($1))/eg;
     return decode_utf8($str);
 }
 
-sub _uri_encode {
-    my ($str) = @_;
-
+sub _uri_encode ($str) {
     my $bytes = encode_utf8($str);
     $bytes =~ s/([^A-Za-z0-9\-._~])/sprintf("%%%02X", ord($1))/eg;
     return $bytes;

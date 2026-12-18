@@ -2,16 +2,24 @@
 
 A client message gets an uppercase echo. Type `bye` to stop the timer and send one local Close. A peer Close needs no application reply.
 
-One `Future::Selector` watches one receive and one timer. Incoming traffic
+The raw Future example uses one selector for input, the timer and scope end. Incoming traffic
 leaves the timer running. Ticks leave the receive running, even if middleware
 has taken a message off the wire and is still processing it. Each result
 is consumed once before that source is registered again.
 
-When both are ready the loop handles input first. A local `bye` or a peer
-Close stops further ticks. One loop awaits every
-send and releases pending waits on exit. Errors reach the caller.
+Each turn handles one event. If input and a tick are both ready, input
+goes first. The tick waits for the next turn, so `bye` or a peer Close
+can stop it. The loop checks the connection before starting new waits
+and when the selector wakes.
 
-Requires Perl 5.26 or newer and `Future::Selector`. See the local [cpanfile](cpanfile).
+On exit the loop releases its timer and end observer. The handler awaits
+any receive still in middleware. If output fails while a server read is
+waiting, the handler aborts a still-live scope to wake the read. If the
+client left during a send and the input audit also failed, the audit
+failure reaches the caller. For two independent failures the handler
+reports the read error and propagates the original error.
+
+Requires Perl 5.40 or newer and `Future::Selector`. See the local [cpanfile](cpanfile).
 
 ## Quick Start
 

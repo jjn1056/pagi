@@ -59,7 +59,7 @@ same app runs unchanged on any conforming PAGI server.
 ## Why this matters
 
 You just watched routing, path parameters, and correct async concurrency happen
-in about fifty lines of plain Perl — nothing newer than 5.18, no XS, no magic.
+in about fifty lines of Perl 5.40.
 Scale that thought up:
 
 - A real framework adds *more* of the same kind of layering — it is not a

@@ -20,14 +20,14 @@ pagi-server --app examples/08-tls-introspection/app.pl --port 5000 \
 ```bash
 # HTTPS request - shows TLS info
 curl -k https://localhost:5000/
-# => TLS Connection Info:
-# => Protocol: TLSv1.3
-# => Cipher: TLS_AES_256_GCM_SHA384
-# => ...
+# => TLS info:
+# => JSON with tls_version, cipher_suite and client_cert
 
-# HTTP request (without TLS) - shows fallback message
-curl http://localhost:5000/
-# => No TLS connection detected
+# To try without TLS, start a second server on a different port.
+pagi-server --app examples/08-tls-introspection/app.pl --port 5001
+# In another terminal
+curl http://localhost:5001/
+# => Connection is not using TLS
 ```
 
 **Note:** Use `-k` flag with curl to accept self-signed certificates.

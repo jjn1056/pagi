@@ -200,11 +200,6 @@
                 // Update worker stats from broadcast
                 updateWorkerStats(data.data);
                 break;
-
-            case 'ping':
-                // Respond to server ping
-                sendWebSocket({ type: 'pong', ts: data.ts });
-                break;
         }
     }
 

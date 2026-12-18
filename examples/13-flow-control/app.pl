@@ -1,5 +1,4 @@
-use strict;
-use warnings;
+use v5.40;
 use Future::AsyncAwait;
 use Future::IO;
 
@@ -22,9 +21,7 @@ async sub current_reading {
     return scalar(localtime) . ' ' . ('.' x 2000);
 }
 
-async sub app {
-    my ($scope, $receive, $send) = @_;
-
+async sub app ($scope, $receive, $send) {
     die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'sse';
 
     await $send->({
@@ -36,22 +33,17 @@ async sub app {
     my $conn = $scope->{'pagi.connection'};
     my $transport = $scope->{'pagi.transport'};   # undef if the server can't measure
 
-    my ($sent, $skipped, $iter) = (0, 0, 0);
+    my $has_mark = $transport && $transport->can('high_water_mark');
+    my ($sent, $skipped) = (0, 0);
 
     while ($conn->is_connected) {
-        my $reading = await $conn->cancel_on_end(\&current_reading);
+        my $reading = await current_reading();
         last unless $conn->is_connected;
-        $iter++;
 
-        # Conflate: skip this reading if the client is already behind -- it will
-        # get the next, fresher one. Threshold relative to the server's own
-        # ceiling rather than a hard-coded byte count.
-        my $behind = 0;
-        if ($transport) {
-            my $ceiling = $transport->high_water_mark // 65536;
-            $behind = $transport->buffered_amount > $ceiling / 2;
-        }
-
+        # Skip stale readings above half the high mark, or 32 KiB without a mark.
+        my $buffered = $transport ? $transport->buffered_amount : 0;
+        my $ceiling = $has_mark ? $transport->high_water_mark : undef;
+        my $behind = $buffered > ($ceiling // 65_536) / 2;
         if ($behind) {
             $skipped++;
         }
@@ -63,10 +55,9 @@ async sub app {
         # Log a summary roughly once a second so you can watch it conflate.
         warn sprintf "[%s] sent=%d skipped=%d buffered=%d\n",
             ($behind ? 'CONFLATING' : 'healthy'),
-            $sent, $skipped,
-            ($transport ? $transport->buffered_amount : 0)
-            if $iter % 50 == 0;
+            $sent, $skipped, $buffered
+            if ($sent + $skipped) % 50 == 0;
     }
 }
 
-\&app;  # Return coderef when loaded via do
+\&app;

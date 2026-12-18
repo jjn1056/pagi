@@ -64,7 +64,7 @@ in about fifty lines of plain Perl.
 | Migrate from PSGI | [`PAGI::PSGI`](lib/PAGI/PSGI.pod) |
 | Build a framework on it | [`PAGI::Building`](lib/PAGI/Building.pod) |
 | Read the formal specification | [`PAGI::Spec`](lib/PAGI/Spec.pod) |
-| Run something | [`examples/`](examples/) |
+| Run something | [Report room](examples/22-report-room/README.md) · [All examples](examples/) |
 
 (POD renders nicely with `perldoc PAGI::Tutorial` or on MetaCPAN once released.)
 

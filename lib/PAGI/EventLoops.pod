@@ -353,58 +353,27 @@ Register each Future once. Keep it in the selector until you consume
 its result. Repeatedly attaching callbacks to a pending receive on
 each tick can leave thousands of callbacks waiting for a single message.
 
-After accepting a WebSocket, pass this helper a callback that returns
-a Future for each incoming message.
+Watch one C<end_future>, one receive and one timer. Check C<is_connected>
+before starting new waits and again when the selector wakes. The server
+can already know the client left while the end notification is still
+queued. A selector can return several pairs. Handle one per turn and
+keep the others until the next turn.
 
-    use v5.26;
-    use warnings;
-    use Future::AsyncAwait;
-    use Future::IO;
-    use Future::Selector;
+The examples use C<on_ready> to tell the selector when input is ready.
+This leaves the receive result for exactly one reader. The loop calls
+C<get> when it handles the input. If the loop exits first, cleanup awaits
+the receive instead. An output failure can leave a server read waiting
+for input. If the scope is still live, use C<abort> to wake the read.
+Await the wrapper even if the client left. If a write failed because the
+client left and the input audit failed too, propagate the audit failure.
+When two independent operations fail, report both.
 
-    async sub read_with_ticks {
-        my ($conn, $receive, $send, $handle_message) = @_;
-        my ($input, $tick);
-        my $loop = (async sub {
-            my $selector = Future::Selector->new;
-            $selector->add(data => 'input', f => $input = $receive->());
-            $selector->add(data => 'tick',  f => $tick = Future::IO->sleep(1));
-
-            while ($conn->is_connected) {
-                my %ready = await $selector->select;
-                last unless $conn->is_connected;
-                if ($ready{input}) {
-                    my $event = $input->get;
-                    last if $event->{type} eq 'websocket.disconnect';
-                    await $handle_message->($event);
-                    last unless $conn->is_connected;
-                    $selector->add(data => 'input', f => $input = $receive->());
-                }
-                if ($ready{tick}) {
-                    await $send->({ type => 'websocket.send', text => 'tick' });
-                    last unless $conn->is_connected;
-                    $selector->add(data => 'tick', f => $tick = Future::IO->sleep(1));
-                }
-            }
-        })->();
-
-        $loop->on_ready(sub {
-            $input->cancel if $input && !$input->is_ready;
-            $tick->cancel if $tick && !$tick->is_ready;
-        });
-        await $loop;
-        $input->get if $input && $input->is_failed;
-    }
-
-Use a distinct key for each source and check both keys. One selection
-can return several pairs. A failed source fails the selection. A
-cancelled source is ignored, so cancellation alone cannot wake a
-selector waiting for input. The final C<get> propagates a receive
-failure even if the peer left while the last send was pending.
+Release the private timer and end observer whenever the loop exits.
+Only explicit cancellation of the handler cancels the pending receive.
+A client disconnect still lets receive middleware finish.
 
 F<examples/18-bidirectional-websocket> and F<examples/20-streaming-echo>
-keep references to the two waits and cancel outstanding operations when
-the loop finishes, even on failure. They give input priority so a local
+show the full loop and cleanup. They give input priority so a local
 Close or HTTP EOF stops ticks immediately. One loop awaits each send
 directly. A send already in progress can still finish or fail while
 the peer is gone. Await required cleanup directly as well.
@@ -422,28 +391,40 @@ B<shallow copy> of the lifespan state -- the I<values> (object references) are
 shared, but the top-level keys are private to each copy. So store one object and
 reach it through that shared reference; never reassign a top-level C<state> key
 and expect other scopes to see it (see L<PAGI::Spec::Lifespan/Lifespan State>).
-The hub owns its waiter list and only ever mutates it in place:
-
-    use v5.24;
-    use warnings;
-    use Future;
+Each request gets its own waiter. The hub removes it on disconnect or
+delivery. A new subscription created while publishing waits for the
+next tick. This is the raw Future version from the example.
 
     package TickHub {
-        sub new       { bless { count => 0, waiters => [] }, shift }
-        sub count     { $_[0]{count} }
-        sub next_tick {                          # subscribe: a Future for the next tick
-            my $self = shift;
-            push @{ $self->{waiters} }, my $f = Future->new;
-            return $f;
+        sub new { bless { count => 0, beats => 0, waiters => {} }, shift }
+
+        sub count { $_[0]{count} }
+        sub beats { $_[0]{beats} }
+
+        # Subscribe to the next tick: returns a Future that resolves with the new
+        # tick count. Non-blocking -- the caller awaits it while others are served.
+        sub next_tick {
+            my ($self, $conn) = @_;
+            my $id = ++$self->{serial};
+            my $tick = $self->{waiters}{$id} = Future->new;
+            # Retire this listener without stopping either worker timer.
+            my $registration = $conn->on_end(sub {
+                my $pending = delete $self->{waiters}{$id} or return;
+                $pending->done(undef);
+            });
+            $tick->on_ready(sub { $registration->remove });
+            return $tick;
         }
-        sub publish {                            # advance, then wake everyone waiting
-            my $self = shift;
-            $self->{count}++;
-            # splice drains the list IN PLACE (never reassigns the slot); iterating
-            # the drained copy means a subscriber that re-subscribes synchronously
-            # cannot grow the list we are walking.
-            my @waiting = splice @{ $self->{waiters} };
-            $_->done($self->{count}) for grep { !$_->is_ready } @waiting;
+
+        sub publish {
+            my ($self) = @_;
+            my $count = ++$self->{count};
+            # A reader may resubscribe synchronously. Wake only the old readers.
+            for my $id (keys %{ $self->{waiters} }) {
+                my $tick = delete $self->{waiters}{$id} or next;
+                $tick->done($count) unless $tick->is_ready;
+            }
+            return;
         }
     }
 
@@ -469,7 +450,7 @@ the next tick without calling C<$receive>.
         my ($scope, $send, $hub) = @_;
         my $conn = $scope->{'pagi.connection'};
         while ($conn->is_connected) {
-            my $tick = await $conn->cancel_on_end(sub { $hub->next_tick });
+            my $tick = await $hub->next_tick($conn);
             last unless $conn->is_connected;
             await $send->({
                 type => 'http.response.body', body => qq({"tick":$tick}\n), more => 1,
@@ -477,7 +458,7 @@ the next tick without calling C<$receive>.
         }
     }
 
-Disconnect cancels this subscriber's wait. The worker continues to
+Disconnect wakes this subscriber with C<undef>. The worker continues to
 publish ticks for the other clients.
 
 In F<examples/17-event-middleware> the middleware owns the ticker. This
@@ -487,12 +468,14 @@ If both complete together, the wrapper returns one event and saves
 the other for the next call. Once the HTTP response has started, the
 handler can read ticks and protocol events from the same C<$receive>.
 
-    use v5.26;
-    use warnings;
+An interrupted read or write fails at C<await>. The C<http.disconnect>
+event covers clean completion. The middleware uses C<on_disconnect>
+to log an interruption even when the handler is waiting on output.
+
+    use v5.40;
     use Future::AsyncAwait;
 
-    async sub forward_ticks {
-        my ($receive, $send) = @_;
+    async sub forward_ticks ($receive, $send) {
         while (1) {
             my $event = await $receive->();
             last if $event->{type} eq 'http.disconnect';

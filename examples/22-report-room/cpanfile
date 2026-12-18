@@ -1,0 +1,9 @@
+requires 'perl', '5.040';
+requires 'Future', '0.54';
+requires 'Future::AsyncAwait', '0.66';
+requires 'Future::IO', '0.23';
+requires 'Future::IO::Impl::IOAsync';
+requires 'PAGI::Server';
+# Only ledger.pl, the child process, loads these.
+requires 'DBI';
+requires 'DBD::SQLite';

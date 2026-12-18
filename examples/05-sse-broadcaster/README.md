@@ -3,20 +3,16 @@
 Streams `text/event-stream` data by emitting:
 - `sse.start` (replaces `http.response.start` for SSE).
 - Multiple `sse.send` events with UTF-8 text payloads.
-- `sse.close` only when every event went: a stream cut short does not claim
-  to be complete.
+- `sse.close` after the last successful send.
 
-## Why wrap the sleep in `cancel_on_end`?
+## What if the client leaves?
 
-The one-second timer stands in for expensive work, such as fetching
-this subscriber’s next update from a remote service. If the subscriber
-leaves, `cancel_on_end` cancels the pending Future and wakes the handler.
-The `is_connected` check alone would prevent the send, but the handler
-would still have to wait for the lookup to finish.
+The handler lets the one-second pause finish. If the client left, the
+next send fails with `pagi.disconnected`. The handler stops there,
+so it never sends `sse.close` for a stream cut short.
 
-Only wrap work you can safely abandon. Other subscribers may still need
-a shared lookup. The handler awaits each send separately because
-middleware may still need to finish work or report an error.
+If the next tick could be minutes away, see [SSE endings](../21-sse-endings/README.md)
+for how to interrupt the timer on disconnect.
 
 ## Quick Start
 

@@ -1,10 +1,7 @@
-use strict;
-use warnings;
+use v5.40;
 use Future::AsyncAwait;
 
-async sub handle_lifespan {
-    my ($scope, $receive, $send) = @_;
-
+async sub handle_lifespan ($scope, $receive, $send) {
     my $state = $scope->{state} //= {};
 
     while (1) {
@@ -14,15 +11,12 @@ async sub handle_lifespan {
             await $send->({ type => 'lifespan.startup.complete' });
         }
         elsif ($event->{type} eq 'lifespan.shutdown') {
-            await $send->({ type => 'lifespan.shutdown.complete' });
-            last;
+            return await $send->({ type => 'lifespan.shutdown.complete' });
         }
     }
 }
 
-async sub handle_http {
-    my ($scope, $send) = @_;
-
+async sub handle_http ($scope, $send) {
     my $state = $scope->{state} // {};
     my $greeting = $state->{greeting} // 'Hello';
 
@@ -35,9 +29,7 @@ async sub handle_http {
     await $send->({ type => 'http.response.body', body => "$greeting via shared state", more => 0 });
 }
 
-async sub app {
-    my ($scope, $receive, $send) = @_;
-
+async sub app ($scope, $receive, $send) {
     return await handle_lifespan($scope, $receive, $send) if $scope->{type} eq 'lifespan';
     return await handle_http($scope, $send) if $scope->{type} eq 'http';
     die "Unsupported scope type: $scope->{type}";
