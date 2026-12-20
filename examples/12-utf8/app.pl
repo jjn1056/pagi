@@ -2,6 +2,9 @@ use v5.40;
 use utf8;
 use Future::AsyncAwait;
 use Encode qw(decode_utf8 encode_utf8);
+use HTML::Escape qw(escape_html);
+use URI::Escape qw(uri_escape_utf8);
+use WWW::Form::UrlEncoded qw(parse_urlencoded);
 
 # =============================================================================
 # PAGI UTF-8 Round-Trip Test Demo
@@ -55,14 +58,11 @@ my $app = async sub ($scope, $receive, $send) {
         my $chars = length($echo);
         my $bytes = length(encode_utf8($echo));
         my $codepoints = join ' ', map { sprintf 'U+%04X', ord($_) } split //, $echo;
-        # Count the original characters, then quote the text for the page.
-        $echo =~ s/&/&amp;/g;
-        $echo =~ s/</&lt;/g;
-        $echo =~ s/>/&gt;/g;
+        my $escaped = escape_html($echo);
         $echo_section = <<"ECHO";
 <div style="background: #e8f5e9; padding: 1em; margin: 1em 0; border-radius: 4px;">
   <h2>Echo (from $source):</h2>
-  <pre style="font-size: 1.5em;">$echo</pre>
+  <pre style="font-size: 1.5em;">$escaped</pre>
   <p>Characters: $chars | UTF-8 bytes: $bytes</p>
   <p>Codepoints: $codepoints</p>
 </div>
@@ -72,7 +72,7 @@ ECHO
     # Build path test links
     my @path_samples = ('λ', '🔥', '中文', '♥', 'café');
     my $path_links = join ' | ', map {
-        my $encoded = _uri_encode($_);
+        my $encoded = uri_escape_utf8($_);
         qq{<a href="/echo/$encoded">$_</a>}
     } @path_samples;
     
@@ -123,17 +123,10 @@ HTML
 };
 
 sub _form_text ($fields) {
-    return unless $fields =~ /(?:^|&)text=([^&]*)/;
-    my $str = $1;
-    $str =~ tr/+/ /;
-    $str =~ s/%([0-9A-Fa-f]{2})/chr(hex($1))/eg;
-    return decode_utf8($str);
-}
-
-sub _uri_encode ($str) {
-    my $bytes = encode_utf8($str);
-    $bytes =~ s/([^A-Za-z0-9\-._~])/sprintf("%%%02X", ord($1))/eg;
-    return $bytes;
+    for my ($name, $value) (parse_urlencoded($fields)) {
+        return decode_utf8($value) if $name eq 'text';
+    }
+    return;
 }
 
 $app;

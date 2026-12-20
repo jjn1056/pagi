@@ -1,3 +1,6 @@
 requires 'perl', '5.040';
 requires 'Future::AsyncAwait';
+requires 'HTML::Escape';
+requires 'URI::Escape';
+requires 'WWW::Form::UrlEncoded';
 requires 'PAGI::Server';

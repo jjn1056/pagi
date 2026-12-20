@@ -36,7 +36,7 @@ jobs:
 
       - name: Install optional example test dependencies
         if: matrix.perl == '5.40' || matrix.perl == '5.42'
-        run: cpanm --notest Future::Selector JSON::MaybeXS
+        run: cpanm --notest Future::Selector HTML::Escape JSON::MaybeXS URI::Escape WWW::Form::UrlEncoded
 
       - name: Run tests
         run: prove -lvr t/

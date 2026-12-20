@@ -4,7 +4,10 @@ Demonstrates UTF-8 handling across all PAGI input vectors.
 
 ## Run
 
+From the repository root, install the example's dependencies and start the server.
+
 ```bash
+cpanm --installdeps examples/12-utf8
 pagi-server --app examples/12-utf8/app.pl --port 5000
 ```
 
@@ -20,7 +23,8 @@ Visit http://localhost:5000/
 ## Key Points
 
 - `$scope->{path}` is already UTF-8 decoded
-- Query strings and bodies arrive as bytes - app must decode
+- For query strings and form bodies, `parse_urlencoded` returns bytes. The app calls `decode_utf8` on the first `text` value.
+- The app counts the original text, uses `escape_html` to display it literally, and uses `uri_escape_utf8` for the sample links.
 - The app reads the POST body only when the path and query supply no text.
 - Response bodies must be `encode_utf8()` before sending
 - `Content-Length` must be byte length, not character count

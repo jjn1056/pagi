@@ -9,6 +9,7 @@ plan skip_all => 'examples use Perl 5.40' if $] < 5.040;
 my %app;
 for my $id (qw(01 03 06 07 08 12)) {
     next if $id eq '08' && !eval { require JSON::MaybeXS; 1 };
+    next if $id eq '12' && !eval { require HTML::Escape; require URI::Escape; require WWW::Form::UrlEncoded; 1 };
     my ($file) = glob "$FindBin::Bin/../examples/$id-*/app.pl";
     $app{$id} = eval "package Example$id; do \$file" or die "$id: $@ $!";
 }
@@ -60,13 +61,19 @@ subtest '07 flushes only between lines and only when supported' => sub {
     }
 };
 
-subtest '12 reads form data only when the POST body supplies the text' => sub {
+subtest '12 echoes UTF-8 from the path, query string or POST body' => sub {
+    plan skip_all => 'install the dependencies in examples/12-utf8/cpanfile' unless $app{'12'};
     like response('12', {path => '/echo/path'}), qr/Echo \(from path\)/;
     like response('12', {query_string => 'text=query'}), qr/Echo \(from query string\)/;
     like response('12', {method => 'GET'}), qr/<form method="POST"/;
     like response('12', {}, 'text=%CE', '%BB'), qr/U\+03BB/;
     like response('12', {}, 'context=no&text=a%2Bb+c&tail=no'), qr/>a\+b c<\/pre>/;
     like response('12', {query_string => 'context=no&text=%3Ca%26b%3E'}), qr/>&lt;a&amp;b&gt;<\/pre>/;
+
+    my $page = response('12', {query_string => 'te%78t=%3C%F0%9F%94%A5%26%3E&text=second'});
+    like $page, qr{>&lt;\xF0\x9F\x94\xA5&amp;&gt;</pre>}, 'escape the first text field for HTML';
+    like $page, qr{Characters: 4 \| UTF-8 bytes: 7}, 'count the original text';
+    like $page, qr{href="/echo/%F0%9F%94%A5"}, 'quote the UTF-8 bytes in a sample link';
 };
 
 done_testing;
