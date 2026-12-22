@@ -494,8 +494,8 @@ Prefer async alternatives when available:
 =item 2. B<Use a Worker Pool for CPU-bound Work>
 
 For CPU-intensive operations (password hashing, image processing), offload to
-a subprocess. See L<PAGI::Cookbook> for patterns using L<IO::Async::Function>
-or external job queues.
+a subprocess. See L<PAGI::Cookbook/Running blocking work in a child process>
+for an example using L<Future::IO::Function>.
 
 =back
 

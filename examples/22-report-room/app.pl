@@ -4,7 +4,6 @@ use File::Spec;
 use Future;
 use Future::AsyncAwait;
 use Future::IO;
-use Future::IO::Impl::IOAsync;  # waitpid
 use JSON::PP qw(encode_json);
 
 my $dir = dirname(File::Spec->rel2abs(__FILE__));

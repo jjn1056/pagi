@@ -40,7 +40,8 @@ Examples 14, 17, 18 and 20 also use `Future::Selector`.
 **[Report room](22-report-room/README.md)** lets you try disconnects in a
 browser. Run one SQLite transaction, close either of two live SSE streams
 and rejoin to see the result. The duplicate ticket case verifies rollback
-even after every viewer has left. DBI and DBD::SQLite are local to this example.
+even after every viewer has left. This example uses `Future::IO::Function`
+to run DBI and DBD::SQLite in a child process.
 
 Start with [02](02-streaming-response/README.md) for HTTP or
 [05](05-sse-broadcaster/README.md) for SSE. Both let a one-second pause

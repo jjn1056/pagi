@@ -1059,6 +1059,45 @@ JSON. See L<PAGI::Spec::Tls> for the complete set.
 
 =head1 PUTTING IT TOGETHER
 
+=head2 Running blocking work in a child process
+
+Suppose you need the SHA-256 digest of a large file. An C<async sub>
+still blocks the event loop while it reads and hashes the file. Give
+L<Future::IO::Function> the path and let a child do both jobs.
+
+    use v5.40;
+    use Digest::SHA ();
+    use Future::AsyncAwait;
+    use Future::IO::Function;
+
+    async sub file_digest ($path) {
+        my $pool = Future::IO::Function->new(
+            max_workers => 1,
+            code => sub ($file) {
+                return Digest::SHA->new(256)->addfile($file, 'b')->hexdigest;
+            },
+        );
+        my $result = $pool->call(args => [$path]);
+        await $pool->stop;
+        return await $result;
+    }
+
+    my $digest = await file_digest('downloads/report.csv');
+
+Why call C<stop> before reading the result? This pool has one job.
+C<stop> lets accepted calls finish and waits for the child to exit.
+The call's Future holds the digest or the error. By the time a failed
+call throws at C<await>, the pool has already collected the child.
+
+For frequent calls, create one pool per server worker at lifespan startup
+and await C<stop> at shutdown. Each request can then await its own
+C<call>. Cancelling that Future can remove a queued job. Once a child
+has taken the job, it can finish even if the caller stops waiting.
+
+This recipe needs C<fork> and a server whose L<Future::IO> backend
+supports C<poll>, C<sleep> and C<waitpid>. Let the server select the
+backend.
+
 =head2 One report and two viewers
 
 I<Example: F<examples/22-report-room>>
@@ -1067,6 +1106,10 @@ Open the report room and start a batch. A POST accepts the job. Two
 SSE requests watch it. The first gives up after two seconds. The second
 gets the report. Close the tab during the pause between inserts, then
 reopen it to see what the worker recorded.
+
+F<Batch.pm> uses the same one-job pool as L</Running blocking work in a child process>.
+The child opens SQLite and runs both inserts and the commit or rollback
+in one call. The database handle stays in the child.
 
 The application keeps one Future for the transaction and a separate
 Future for each waiting viewer. Here is the part of C<watch> that

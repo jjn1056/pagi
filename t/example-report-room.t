@@ -7,9 +7,6 @@ use JSON::PP qw(decode_json);
 
 plan skip_all => 'examples use Perl 5.40' if $] < 5.040;
 
-plan skip_all => 'example needs the IO::Async backend for waitpid'
-    unless eval { require Future::IO::Impl::IOAsync; 1 };
-
 {
     package Local::Connection;
     sub new { bless { hooks => {} }, shift }
@@ -135,7 +132,7 @@ subtest 'shutdown joins an unobserved worker even if the child fails' => sub {
         sub { push @sent, $_[0]{type}; Future->done });
     is \@sent, ['lifespan.startup.complete'];
     ok !$shutdown->is_ready;
-    like warnings { $ledger->fail("pipe failed\n") }, [qr/pipe failed/];
+    like warnings { $ledger->fail("worker failed\n") }, [qr/worker failed/];
     ok $shutdown->is_done;
     is $sent[-1], 'lifespan.shutdown.complete';
 };

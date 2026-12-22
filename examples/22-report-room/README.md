@@ -35,11 +35,15 @@ remaining waiter with true. Either the viewer's deadline or its removable
 entry first makes it safe for `done` to resume the handler immediately.
 Each send runs outside that wait.
 
-[Batch.pm](Batch.pm) starts [ledger.pl](ledger.pl) in a child process.
-SQLite and the six-second pause run there. The parent reads the small JSON
-result asynchronously, reaps the child and logs failures even when the
-last viewer has left. Graceful shutdown waits for that work within the
-server's shutdown deadline.
+[Batch.pm](Batch.pm) uses `Future::IO::Function` to run the whole
+transaction in one child. While the child sleeps between inserts,
+the server can accept another viewer or answer `GET /state`.
+
+Each batch gets a fresh child. After submitting the call, `run_ledger`
+awaits `stop` to finish the job and collect the child. It then awaits
+the call's Future for the rows or the error. The server logs the outcome
+even if every viewer has left. Graceful shutdown waits for the batch
+within the server's shutdown deadline.
 
 One worker keeps the latest batch in memory. A second POST while busy
 returns 409 with the current batch. The page polls `GET /state` to show
