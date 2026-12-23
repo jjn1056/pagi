@@ -8,6 +8,8 @@
     The application decides how to wake its own
     subscriber and awaits outstanding sends, receives and cleanup.
     Empty SSE data dispatches one message and an empty id clears the ID.
+  - Examples 17, 18 (wrapped receive) and 22 use Future::Ready to keep
+    pending reads and shared jobs alive when a wait ends.
   - The Report room example shows two independent SSE viewers, a private
     deadline and an application-owned SQLite batch that can outlive both.
   - Cancelling a pending server receive preserves input. Middleware may

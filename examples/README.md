@@ -36,8 +36,9 @@ pagi-server --app examples/05-sse-broadcaster/app.pl --port 5000
 The examples and `PAGI::Cookbook` use Perl 5.40 for signatures and
 `try`/`catch`. PAGI itself still runs on Perl 5.24. For examples that
 run on older Perls, see [PAGI::Tutorial](../lib/PAGI/Tutorial.pod).
-Examples 14 and 22 use `also =>`, available since Future 0.51.
-Examples 11, 17 and 18 use `Future::Selector`.
+Example 14 uses `also =>`, available since Future 0.51.
+Examples 11 and 18 use `Future::Selector`. Examples 17, 22 and the
+wrapped receive in 18 use [Future::Ready](https://metacpan.org/pod/Future::Ready).
 
 ### Reading the disconnect examples
 
@@ -158,10 +159,11 @@ to an upload or to middleware.
 
 [asyncio.wait](https://docs.python.org/3/library/asyncio-task.html#asyncio.wait)
 leaves pending inputs running. Perl's [Future->wait_any](https://metacpan.org/pod/Future#CONVERGENT-FUTURES)
-cancels them by default. In examples 14, 17 and 22, `also =>` lets one
-viewer stop waiting while others still share the tick or batch. A
-pending shared Future can keep callback records until it
-finishes, which matters for feeds that can stay quiet indefinitely.
+cancels them by default. Example 14 protects the shared tick with
+`also =>`. For a source that may stay pending through many waits,
+`select_ready` shares one callback across viewers. It returns the ready
+Futures in input order. Examples 17, 18 and 22 use that list to decide
+which results to handle.
 
 ### What a disconnect means
 

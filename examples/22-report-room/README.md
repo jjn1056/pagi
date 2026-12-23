@@ -28,19 +28,21 @@ Click **Rejoin** on A to get the same result.
 
 ## Follow the work
 
-In the [handler](app.pl), `start_batch` creates one completion signal with
-`Future->wait_all($job->{work})`. It wakes viewers whether the batch
-committed or failed. The original Future still has the rows or the error.
+The [handler](app.pl) borrows the batch Future. Each viewer supplies a
+fresh end observer and can choose a two-second deadline.
 
-Each viewer waits for that signal, its own disconnect, and optionally a
-two-second deadline. In `watch`, `also =>` protects the shared signal when
-a viewer leaves. The other waits belong to that viewer and can be cancelled.
-The viewer checks the batch outcome before sending, so zero rows still
-produce a successful `[]` result. Each send runs outside the wait.
+```perl
+my $wait = select_ready($job->{work},
+    owned   => [$conn->end_future],
+    timeout => $short ? Future::IO->sleep(2) : undef,
+);
+```
 
-A departed viewer can leave a callback record on the completion signal
-until the batch finishes. This demo runs a short batch. For an open-ended
-feed, use a removable subscription.
+[Future::Ready](https://metacpan.org/pod/Future::Ready) retires that
+viewer's remaining observer and timer. The batch keeps running. On a
+disconnect the handler leaves quietly. An empty list means the deadline
+expired. A completed batch appears in the list even if it returned zero
+rows or failed. The handler reads the outcome from the batch itself.
 
 [Batch.pm](Batch.pm) uses `Future::IO::Function` to run the whole
 transaction in one child. While the child sleeps between inserts,
@@ -70,8 +72,8 @@ curl http://127.0.0.1:5022/state
 
 **Same.** A viewer in either version can stop waiting without cancelling the shared job.
 Python uses [asyncio.wait](https://docs.python.org/3/library/asyncio-task.html#asyncio.wait)
-and a private disconnect reader. Perl marks the batch completion signal
-as shared with `also =>` and gets a private `end_future` from the connection.
+and a private disconnect reader. Perl uses `select_ready` and gets a
+private `end_future` from the connection.
 
 ```python
 # A timeout or a departing viewer leaves the batch running.

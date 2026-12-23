@@ -342,9 +342,10 @@ still receive the shared result.
 
 =item *
 
-B<Independent sources.> Keep one L<Future::Selector> for the life
-of the loop. When a timer expires the pending input still matters.
-When a message arrives the timer keeps its original deadline.
+B<Independent sources.> Keep one L<Future::Selector> for a loop with
+named inputs, or use L<Future::Ready> to get the original ready Futures
+in input order. Both let a pending receive survive a tick and a timer
+keep its deadline across messages.
 
 =back
 
@@ -356,9 +357,8 @@ number to receive middleware, which starts an audit. A tick fires.
 Cancelling the wrapped receive now can lose that number, even though
 cancelling a pending B<server> receive consumes nothing.
 
-Register each Future once. Keep it in the selector until you consume
-its result. Repeatedly attaching callbacks to a pending receive on
-each tick can leave thousands of callbacks waiting for a single message.
+Avoid adding a callback to a pending receive on every tick. A quiet
+client can leave thousands of callbacks waiting for a single message.
 
 F<examples/18-bidirectional-websocket/app.pl> reads directly from the
 server. One selector watches a receive and a timer. When both are ready,
@@ -367,16 +367,21 @@ Otherwise it handles both results. It awaits each send directly and
 cancels any outstanding server read and timer on exit.
 
 F<examples/18-bidirectional-websocket/wrapped-receive.pl> shows what
-changes when the receive includes an audit that must finish. Add one
-C<end_future> to the selector so the timer can stop while the audit
-runs. Check C<is_connected> before starting new waits and again when
-the selector wakes. The server can already know the client left while
-the end notification is still queued.
+changes when the receive includes an audit that must finish. Borrow
+the receive, the timer and a single end observer with L<Future::Ready>.
 
-The second handler uses C<on_ready> to tell the selector when input is
-ready. This leaves the receive result for exactly one reader. The loop calls
-C<get> when it handles the input. If the loop exits first, cleanup awaits
-the receive instead. An output failure can leave a server read waiting
+    use Future::Ready qw(select_ready);
+
+    @ready = await select_ready($input, $tick, $end) unless @ready;
+    last unless $conn->is_connected;
+
+The server can already know the client left while the end notification
+is still queued. Check the connection before starting new waits and
+again on waking. Consume one event at a time, keeping any other ready
+event for the next turn. The loop calls C<get> when it handles input.
+If the loop exits first, cleanup awaits the receive instead.
+
+An output failure can leave a server read waiting
 for input. If the scope is still live, use C<abort> to wake the read.
 Await the wrapper even if the client left. If a write failed because the
 client left and the input audit failed too, propagate the audit failure.
@@ -498,16 +503,18 @@ receive both.
 A pending shared Future can retain a callback record for each completed
 wait until it fires. Here the tick normally arrives within two seconds.
 For an indefinitely pending input, avoid adding a new callback on every
-iteration. Use a persistent selector or a removable subscription.
+iteration. L<Future::Ready> shares one callback on each pending input.
 
 In F<examples/17-event-middleware> the middleware owns the ticker. This
 lets other layers inside it log or transform ticks alongside protocol
-events. One selector per request keeps a receive and a private wait for
-the shared tick. With just one input, C<< Future->wait_any(also => $tick) >>
-gives the middleware a wait it can cancel on exit without cancelling the
-tick. If both inputs are ready, the wrapper returns one event and saves
-the other for the next call. Once the HTTP response has started, the
-handler can read ticks and protocol events from the same C<$receive>.
+events. Each request borrows the shared tick and its own receive.
+
+    @ready = await select_ready($input, $tick);
+
+Cancelling the wait leaves both inputs available to the next caller.
+If both inputs are ready, the wrapper returns the protocol event and
+saves the tick for the next call. Once the HTTP response has started,
+the handler can read ticks and protocol events from the same C<$receive>.
 
 An interrupted read or write fails at C<await>. The middleware uses
 C<on_disconnect> to log an interruption even when the handler is
