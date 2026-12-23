@@ -975,6 +975,29 @@ If the save succeeds, the caller still sees any read or write failure.
 If both operations fail, C<on_fail> logs the first error and C<await>
 propagates the save failure.
 
+If you use PAGI::Tools, L<PAGI::Utils/with_cleanup> can handle the
+two error paths for you. Put the loop in the first callback and return
+the save Future from the second, as in
+F<examples/19-shutdown-cleanup/with-cleanup.pl>.
+
+    use PAGI::Utils qw(with_cleanup);
+
+    await with_cleanup($scope->{'pagi.connection'}, async sub {
+        while (1) {
+            my $event = await $receive->();
+            last if $event->{type} eq 'websocket.disconnect';
+            next unless $event->{type} eq 'websocket.receive';
+            push @messages, $event->{text} // '';
+            await $send->({ type => 'websocket.send', text => "noted: " . scalar(@messages) });
+        }
+    }, sub { save_session($id, \@messages) });
+
+The helper waits for the save before propagating a failed send. If
+the client leaves and the save fails, the save error reaches the caller.
+If two independent operations fail, the helper preserves the first
+error and warns about the save. Cancelling the handler can still
+interrupt cleanup.
+
 Keep per-connection cleanup here, where the messages are. The server
 waits for handlers to return up to its shutdown deadline, then sends
 C<lifespan.shutdown>. Use that event for process-wide cleanup such as

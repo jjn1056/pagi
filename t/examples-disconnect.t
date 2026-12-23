@@ -320,6 +320,38 @@ subtest '19 preserves an independent read error if saving also fails' => sub {
     like \@warnings, [qr/read audit failed/];
 };
 
+subtest '19 optional Tools variant waits for the save and preserves independent errors' => sub {
+    plan skip_all => 'requires PAGI::Tools with with_cleanup'
+        unless eval { require PAGI::Utils; PAGI::Utils->can('with_cleanup') };
+    local $apps{19} = do {
+        package Example19Tools;
+        do "$FindBin::Bin/../examples/19-shutdown-cleanup/with-cleanup.pl" or die $@ || $!;
+    };
+    my $log = '';
+    open local *STDERR, '>', \$log or die $!;
+    my @lost = ("peer left\n", 'pagi.disconnected', 'client_closed');
+    my @store = ("store failed\n", 'store', 42);
+    for my $fail_save (0, 1) {
+        my $app = run_app('19', 2);
+        deliver({type => 'websocket.receive', text => 'hello'});
+        $conn->end;
+        is \@timers, [], 'the acknowledgement is still pending';
+        $gate->fail(@lost);
+        is scalar @timers, 1;
+        ok !$app->is_ready, 'save is pending';
+        $fail_save ? $timers[0]->fail(@store) : tick();
+        is [$app->failure], $fail_save ? \@store : \@lost;
+    }
+    like $log, qr/saved 1 message/;
+
+    my $app = run_app('19');
+    my @audit = ("read audit failed\n", 'audit', 7);
+    $input->fail(@audit);
+    $timers[0]->fail(@store);
+    is [$app->failure], \@audit;
+    like \@warnings, [qr/store failed/];
+};
+
 subtest '20 echoes before EOF and waits for each send before reading again' => sub {
     my $app = run_app('20', 2);
     my $first = $input;
