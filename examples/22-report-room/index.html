@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report room · PAGI</title>
+<style>
+  * { box-sizing: border-box }
+  body { margin: 0; background: #f4f5f2; color: #172d30; font: 16px/1.5 system-ui, sans-serif }
+  main { width: min(850px, 92%); margin: 5vh auto }
+  h1 { font-size: clamp(38px,6vw,60px); line-height: 1.08; letter-spacing: -.055em; margin: .25em 0 }
+  h2 { margin: 0; font-size: 20px; letter-spacing: -.03em }
+  p { margin: 0 }
+  .label { font: bold 12px ui-monospace, monospace; text-transform: uppercase; letter-spacing: .11em }
+  .brand { color: #026b60; display: flex; align-items: center; gap: 9px }
+  .brand::before { content: ""; width: 18px; height: 18px; border-radius: 50%; box-shadow: inset 0 0 0 5px }
+  .intro { color: #445e60; max-width: 66ch }
+  form, header, footer { display: flex; flex-wrap: wrap; align-items: center; gap: 12px }
+  form { margin: 26px 0 16px }
+  select, button { font: inherit; padding: .65em 1em; border: 1px solid #bfccc9; border-radius: 8px;
+    background: white; color: inherit; cursor: pointer }
+  select { flex: 1; min-width: 0 }
+  button { font-weight: 620 }
+  button:hover:enabled { border-color: #027a6e; color: #03665c }
+  form button { background: #006c60; color: white; border-color: transparent; min-width: 160px }
+  form button:hover:enabled { background: #034941; color: white }
+  :disabled { opacity: .58; cursor: default }
+  section, article { border-radius: 16px; padding: clamp(16px,3vw,24px) }
+  section { background: #153639; color: white }
+  header { justify-content: space-between }
+  section header { color: #b6dad3 }
+  #count { font-size: 14px; font-variant-numeric: tabular-nums }
+  #status { margin: 10px 0 4px; font-size: 26px }
+  #detail { color: #c3dcd9 }
+  #rail { height: 4px; background: #39595c; border-radius: 2px; overflow: hidden; margin-top: 20px }
+  #rail::after { display: block; content: ""; height: 100%; background: #7ce0bd }
+  [data-state=idle] #rail::after { width: 0 }
+  [data-state=running] #rail::after { width: 28%; animation: wait 1.6s ease-in-out infinite alternate }
+  [data-state=rolled_back] #rail::after, [data-state=failed] #rail::after { background: #ffa683 }
+  @keyframes wait { to { transform: translateX(258%) } }
+  @media (prefers-reduced-motion: reduce) { #rail::after { animation: none !important } }
+  .viewers { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin: 16px 0 }
+  article { background: white; border: 1px solid #d5dfdb }
+  article small { color: #52696b }
+  article p { min-height: 3.5em; margin-top: 14px }
+  article button { padding: .44em .9em; font-size: 14px }
+  footer { font-size: 14px; color: #496163; padding: 6px 0 }
+  #error { color: #a02b14 }
+  @media (max-width: 580px) {
+    main { margin: 22px auto }
+    .viewers { grid-template-columns: 1fr }
+    form > * { width: 100% }
+    article p { min-height: 2.4em }
+    form select { flex: auto }
+  }
+</style>
+<main>
+  <div class="label brand">PAGI &nbsp;/&nbsp; SSE demo</div>
+  <h1>Report room</h1>
+  <p class="intro">Start one SQLite batch and watch it from two independent streams.
+    Disconnect either viewer while the database is busy. The other can keep waiting.</p>
+  <form>
+    <select aria-label="Report scenario">
+      <option value="sales">All sales · two matches</option>
+      <option value="empty">Sales of $20 or more · no matches</option>
+      <option value="fail">Duplicate ticket · rollback</option>
+    </select>
+    <button disabled>Run batch</button>
+  </form>
+  <p id="error" role="alert"></p>
+  <section data-state="idle">
+    <header><span class="label" id="batch">SQLite worker</span><span id="count"></span></header>
+    <h2 id="status" aria-live="polite">Ready to run</h2>
+    <p id="detail">Each run pauses six seconds between two inserts.</p>
+    <div id="rail"></div>
+  </section>
+  <div class="viewers">
+    <article>
+      <header><h2>Viewer A</h2><small>2-second limit</small></header>
+      <p aria-live="polite">Stops waiting early.</p>
+      <button disabled>Rejoin</button>
+    </article>
+    <article>
+      <header><h2>Viewer B</h2><small>No time limit</small></header>
+      <p aria-live="polite">Waits for the report.</p>
+      <button disabled>Rejoin</button>
+    </article>
+  </div>
+  <footer>Try disconnecting both viewers, then rejoin after the batch finishes.
+    Reloading the page also picks up the latest batch in this worker.</footer>
+</main>
+<script>
+const $ = selector => document.querySelector(selector);
+const run = $('form button');
+const scenario = $('select');
+let batch, poll;
+const viewers = [...document.querySelectorAll('article')].map((panel, index) => {
+  const button = panel.querySelector('button');
+  const message = panel.querySelector('p');
+  let stream;
+
+  function leave(text) {
+    if (stream) stream.close();
+    stream = null;
+    button.textContent = 'Rejoin';
+    if (text) message.textContent = text;
+  }
+  function join() {
+    leave('Connecting…');
+    button.disabled = false;
+    button.textContent = 'Disconnect';
+    stream = new EventSource('/watch/' + batch + (index ? '' : '/short'));
+    stream.addEventListener('joined', e => {
+      message.textContent = 'Waiting for batch #' + e.data + '…';
+    });
+    stream.addEventListener('result', e => {
+      const rows = JSON.parse(e.data);
+      leave(rows.length ? rows.map(row => '#' + row.ticket + '  $' + (row.cents / 100).toFixed(2)).join('  ·  ')
+                        : 'Report ready. No matching sales.');
+    });
+    stream.addEventListener('withdrawn', e => leave(e.data));
+    stream.addEventListener('stale', e => leave(e.data));
+    stream.addEventListener('failed', e => leave(e.data === 'rolled_back' ?
+      'Duplicate ticket. Transaction rolled back.' : 'Report failed. Check the server log.'));
+    stream.onerror = () => leave('Connection lost. Rejoin to try again.');
+  }
+  button.onclick = () => stream ? leave('Disconnected by you.') : join();
+  return {join, leave};
+});
+
+async function refresh(mode) {
+  clearTimeout(poll);
+  run.disabled = true;
+  scenario.disabled = true;
+  try {
+    const response = mode ? await fetch('/run/' + mode, {method: 'POST'}) : await fetch('/state');
+    if (!response.ok && response.status !== 409) throw Error('HTTP ' + response.status);
+    const job = await response.json();
+    $('#error').textContent = '';
+    if (job.id && batch !== job.id) {
+      batch = job.id;
+      scenario.value = job.mode;
+      viewers.forEach(v => v.join());
+    }
+    $('section').dataset.state = job.status;
+    if (job.id) {
+      $('#batch').textContent = 'SQLite worker  /  Batch #' + batch;
+      $('#count').textContent = job.waiting + ' waiting';
+      const [title, detail] = {
+        running: ['Transaction in progress', 'The worker pauses for six seconds between sales.'],
+        committed: ['Committed', 'Two sales recorded. Report matches: ' + job.matches + '.'],
+        rolled_back: ['Rolled back', 'Ticket #101 was used twice. The worker verified that zero sales remain.'],
+        failed: ['Worker failed', 'Check the server log for the cause.']
+      }[job.status];
+      $('#status').textContent = title;
+      $('#detail').textContent = detail;
+    }
+    run.disabled = scenario.disabled = job.status === 'running';
+    if (run.disabled) poll = setTimeout(() => refresh(), 500);
+  } catch (error) {
+    $('#error').textContent = 'Cannot read the batch. Retrying…';
+    poll = setTimeout(() => refresh(), 2000);
+  }
+}
+$('form').onsubmit = e => { e.preventDefault(); refresh(scenario.value); };
+window.onpagehide = () => { clearTimeout(poll); viewers.forEach(v => v.leave()); };
+window.onpageshow = () => { batch = null; refresh(); };
+</script>
+</html>

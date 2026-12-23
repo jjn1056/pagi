@@ -66,6 +66,29 @@ From an uninstalled PAGI-Server checkout, add `-I /path/to/PAGI-Server/lib`:
 perl -I /path/to/PAGI-Server/lib examples/16-foreign-loop/server.pl
 ```
 
+## Raw ASGI
+
+**Server choice.** Both handlers sleep for one second on the selected loop before replying.
+In the Python version `uvloop.run` selects an asyncio-compatible loop
+for the whole program. In Perl the embedder selects EV for IO::Async and
+wires up Future::IO.
+
+```python
+if __name__ == "__main__":
+    server = uvicorn.Server(uvicorn.Config(app, port=5016, lifespan="off"))
+    uvloop.run(server.serve())
+```
+
+The Python setup is shorter here. [uvloop](https://github.com/MagicStack/uvloop)
+implements the asyncio API. EV sits behind IO::Async in this example.
+Those are different integration jobs. Neither gateway specifies a loop.
+
+[Python](server.py) · [Perl](server.pl) · [Setup and comparison](../README.md#raw-asgi)
+
+```sh
+python examples/16-foreign-loop/server.py
+```
+
 ## See also
 
 - `PAGI::EventLoops` — full embedding guide (D2 section covers EV integration)

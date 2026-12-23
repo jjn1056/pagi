@@ -1,7 +1,6 @@
 package JobRunner::Jobs;
 
-use strict;
-use warnings;
+use v5.40;
 
 use Exporter 'import';
 use Future;
@@ -9,170 +8,77 @@ use Future::AsyncAwait;
 use Future::IO;
 
 our @EXPORT_OK = qw(
-    get_job_types get_job_type
+    get_job_types
     validate_job_params execute_job
 );
 
-# Job type definitions
 my %JOB_TYPES = (
     countdown => {
-        name        => 'countdown',
         description => 'Count down from N seconds',
-        params      => [
-            {
-                name    => 'seconds',
-                type    => 'integer',
-                default => 10,
-                min     => 1,
-                max     => 60,
-                description => 'Number of seconds to count down',
-            },
+        params => [
+            { name => 'seconds', type => 'integer', default => 10, min => 1, max => 60,
+              description => 'Number of seconds to count down' },
         ],
         execute => \&_execute_countdown,
     },
-
     prime => {
-        name        => 'prime',
         description => 'Find prime numbers up to N',
-        params      => [
-            {
-                name    => 'limit',
-                type    => 'integer',
-                default => 1000,
-                min     => 10,
-                max     => 100000,
-                description => 'Find primes up to this number',
-            },
+        params => [
+            { name => 'limit', type => 'integer', default => 1000, min => 10, max => 100000,
+              description => 'Find primes up to this number' },
         ],
         execute => \&_execute_prime,
     },
-
     fibonacci => {
-        name        => 'fibonacci',
         description => 'Calculate Fibonacci sequence',
-        params      => [
-            {
-                name    => 'count',
-                type    => 'integer',
-                default => 20,
-                min     => 5,
-                max     => 50,
-                description => 'Number of Fibonacci numbers to calculate',
-            },
+        params => [
+            { name => 'count', type => 'integer', default => 20, min => 5, max => 50,
+              description => 'Number of Fibonacci numbers to calculate' },
         ],
         execute => \&_execute_fibonacci,
     },
-
     echo => {
-        name        => 'echo',
         description => 'Echo a message after delay',
-        params      => [
-            {
-                name    => 'message',
-                type    => 'string',
-                default => 'Hello, World!',
-                max_length => 200,
-                description => 'Message to echo back',
-            },
-            {
-                name    => 'delay',
-                type    => 'integer',
-                default => 3,
-                min     => 1,
-                max     => 30,
-                description => 'Delay in seconds before echoing',
-            },
+        params => [
+            { name => 'message', type => 'string', default => 'Hello, World!', max_length => 200,
+              description => 'Message to echo back' },
+            { name => 'delay', type => 'integer', default => 3, min => 1, max => 30,
+              description => 'Delay in seconds before echoing' },
         ],
         execute => \&_execute_echo,
     },
 );
 
-#
-# Job Type Registry
-#
-
 sub get_job_types {
-    my () = @_;
-
-    return [
-        map {
-            {
-                name        => $_->{name},
-                description => $_->{description},
-                params      => $_->{params},
-            }
-        }
-        values %JOB_TYPES
-    ];
-}
-
-sub get_job_type {
-    my ($name) = @_;
-
-    return $JOB_TYPES{$name};
-}
-
-#
-# Parameter Validation
-#
-
-sub validate_job_params {
-    my ($type_name, $params) = @_;
-
-    my $job_type = $JOB_TYPES{$type_name};
-
-    unless ($job_type) {
-        return (0, "Unknown job type: $type_name");
+    my @types;
+    for my $name (keys %JOB_TYPES) {
+        my $type = $JOB_TYPES{$name};
+        push @types, { name => $name, description => $type->{description}, params => $type->{params} };
     }
+    return \@types;
+}
 
-    $params //= {};
+sub validate_job_params ($type_name, $params //= {}) {
+    return (0, "Missing 'job_type' field") unless $type_name;
+    return (0, 'Expected a params object') unless ref $params eq 'HASH';
+    my $type = $JOB_TYPES{$type_name} or return (0, "Unknown job type: $type_name");
 
-    # Validate each defined parameter
-    for my $param_def (@{$job_type->{params}}) {
-        my $name = $param_def->{name};
-        my $value = $params->{$name} // $param_def->{default};
-
-        # Check if value is present (after applying default)
-        unless (defined $value) {
-            return (0, "Missing required parameter: $name");
-        }
-
-        # Type validation
-        if ($param_def->{type} eq 'integer') {
-            unless ($value =~ /^\d+$/) {
-                return (0, "Parameter '$name' must be an integer");
-            }
+    for my $field ($type->{params}->@*) {
+        my $name = $field->{name};
+        my $value = $params->{$name} // $field->{default};
+        my $label = "Parameter '$name'";
+        if ($field->{type} eq 'integer') {
+            return (0, "$label must be an integer") unless $value =~ /^\d+$/;
             $value = int($value);
-
-            # Range validation
-            if (defined $param_def->{min} && $value < $param_def->{min}) {
-                return (0, "Parameter '$name' must be at least $param_def->{min}");
-            }
-            if (defined $param_def->{max} && $value > $param_def->{max}) {
-                return (0, "Parameter '$name' must be at most $param_def->{max}");
-            }
+            return (0, "$label must be at least $field->{min}") if $value < $field->{min};
+            return (0, "$label must be at most $field->{max}") if $value > $field->{max};
+        } else {
+            return (0, "$label cannot be empty") unless length $value;
+            return (0, "$label is too long (max $field->{max_length})")
+                if length($value) > $field->{max_length};
         }
-        elsif ($param_def->{type} eq 'string') {
-            unless (length $value) {
-                return (0, "Parameter '$name' cannot be empty");
-            }
-            if (defined $param_def->{max_length} && length($value) > $param_def->{max_length}) {
-                return (0, "Parameter '$name' is too long (max $param_def->{max_length})");
-            }
-        }
-        elsif ($param_def->{type} eq 'array') {
-            unless (ref $value eq 'ARRAY') {
-                return (0, "Parameter '$name' must be an array");
-            }
-            if (defined $param_def->{max_items} && @$value > $param_def->{max_items}) {
-                return (0, "Parameter '$name' has too many items (max $param_def->{max_items})");
-            }
-        }
-
-        # Store validated/normalized value back
         $params->{$name} = $value;
     }
-
     return (1, undef, $params);
 }
 
@@ -180,9 +86,7 @@ sub validate_job_params {
 # Job Execution
 #
 
-sub execute_job {
-    my ($job, $progress_cb, $cancel_check) = @_;
-
+sub execute_job ($job, $progress_cb, $cancel_check) {
     my $job_type = $JOB_TYPES{$job->{type}};
 
     unless ($job_type) {
@@ -196,17 +100,13 @@ sub execute_job {
 # Job Type Implementations
 #
 
-async sub _execute_countdown {
-    my ($job, $progress_cb, $cancel_check) = @_;
-
+async sub _execute_countdown ($job, $progress_cb, $cancel_check) {
     my $seconds = $job->{params}{seconds} // 10;
     my $remaining = $seconds;
 
     while ($remaining > 0) {
         # Check for cancellation
-        if ($cancel_check->()) {
-            die "Job cancelled";
-        }
+        die "Job cancelled" if $cancel_check->();
 
         # Calculate progress
         my $elapsed = $seconds - $remaining;
@@ -216,7 +116,7 @@ async sub _execute_countdown {
         $progress_cb->($percent, $message);
 
         # Wait 1 second
-        await _delay(1);
+        await Future::IO->sleep(1);
 
         $remaining--;
     }
@@ -230,9 +130,7 @@ async sub _execute_countdown {
     };
 }
 
-async sub _execute_prime {
-    my ($job, $progress_cb, $cancel_check) = @_;
-
+async sub _execute_prime ($job, $progress_cb, $cancel_check) {
     my $limit = $job->{params}{limit} // 1000;
     my @primes;
     my $checked = 0;
@@ -240,9 +138,7 @@ async sub _execute_prime {
 
     for my $n (2 .. $limit) {
         # Check for cancellation periodically
-        if ($cancel_check->()) {
-            die "Job cancelled";
-        }
+        die "Job cancelled" if $cancel_check->();
 
         # Check if prime
         my $is_prime = 1;
@@ -263,7 +159,7 @@ async sub _execute_prime {
             $last_update = $percent;
 
             # Yield to event loop periodically
-            await _delay(0.01) if $percent % 20 == 0;
+            await Future::IO->sleep(0.01) if $percent % 20 == 0;
         }
     }
 
@@ -277,16 +173,12 @@ async sub _execute_prime {
     };
 }
 
-async sub _execute_fibonacci {
-    my ($job, $progress_cb, $cancel_check) = @_;
-
+async sub _execute_fibonacci ($job, $progress_cb, $cancel_check) {
     my $count = $job->{params}{count} // 20;
     my @fib = (0, 1);
 
     for my $i (2 .. $count - 1) {
-        if ($cancel_check->()) {
-            die "Job cancelled";
-        }
+        die "Job cancelled" if $cancel_check->();
 
         push @fib, $fib[-1] + $fib[-2];
 
@@ -294,7 +186,7 @@ async sub _execute_fibonacci {
         $progress_cb->($percent, "Calculated F($i) = $fib[-1]");
 
         # Small delay to make progress visible
-        await _delay(0.1);
+        await Future::IO->sleep(0.1);
     }
 
     $progress_cb->(100, 'Complete!');
@@ -307,22 +199,18 @@ async sub _execute_fibonacci {
     };
 }
 
-async sub _execute_echo {
-    my ($job, $progress_cb, $cancel_check) = @_;
-
+async sub _execute_echo ($job, $progress_cb, $cancel_check) {
     my $message = $job->{params}{message} // 'Hello, World!';
     my $delay = $job->{params}{delay} // 3;
 
     for my $i (1 .. $delay) {
-        if ($cancel_check->()) {
-            die "Job cancelled";
-        }
+        die "Job cancelled" if $cancel_check->();
 
         my $remaining = $delay - $i + 1;
         my $percent = int((($i - 1) / $delay) * 100);
         $progress_cb->($percent, "Echoing in $remaining second" . ($remaining == 1 ? '' : 's') . "...");
 
-        await _delay(1);
+        await Future::IO->sleep(1);
     }
 
     $progress_cb->(100, 'Complete!');
@@ -334,18 +222,6 @@ async sub _execute_echo {
     };
 }
 
-#
-# Utility Functions
-#
-
-sub _delay {
-    my ($seconds) = @_;
-
-    # Names no event loop: Future::IO dispatches to whichever implementation
-    # the server bound at startup, so this job runs unchanged under any
-    # conforming PAGI server.
-    return Future::IO->sleep($seconds);
-}
 1;
 
 __END__

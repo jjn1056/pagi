@@ -1,12 +1,11 @@
-use strict;
-use warnings;
+use v5.40;
 use IO::Select;
 use IO::Socket::INET;
 use Time::HiRes qw(time);
 
-# A client that reads while it writes, to watch both directions at once.
-# It uploads 5, 10 and -3 over four seconds and prints every line that comes
-# back as it arrives. With "leave", it hangs up after the second number.
+# Pause between numbers so we can see each reply before the next upload.
+# Send 5, 10 and -3, then finish the upload to get the summary.
+# With "leave", hang up after sending the second number.
 #
 #   perl examples/20-streaming-echo/client.pl 5020
 #   perl examples/20-streaming-echo/client.pl 5020 leave
@@ -41,11 +40,14 @@ while (!$done && time - $t0 < 8) {
     last unless $n;
     $raw .= $chunk;
     $raw =~ s/\A.*?\r\n\r\n//s if $raw =~ /\AHTTP/;    # drop the response head
-    while ($raw =~ s/\A([0-9a-f]+)\r\n//) {            # one chunk at a time
+    # A TCP read can split the size line, payload or trailing CRLF.
+    while ($raw =~ /\A([0-9a-f]+)\r\n/i) {
         my $length = hex $1;
         if ($length == 0) { $done = 1; last }
-        my $data = substr($raw, 0, $length, '');
-        $raw =~ s/\A\r\n//;
+        my $start = length($1) + 2;
+        last if length($raw) < $start + $length + 2;
+        my $data = substr($raw, $start, $length);
+        substr($raw, 0, $start + $length + 2, '');
         printf "%5.1fs  <- %s", time - $t0, $data;
     }
 }

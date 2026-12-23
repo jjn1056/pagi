@@ -11,11 +11,100 @@ Each section below covers one version of the HTTP/WebSocket/SSE sub-spec
 writing to the raw spec, framework authors, and server implementers. The
 version a server implements is C<< $scope->{pagi}{spec_version} >>.
 
+=head1 0.7 TO 0.8
+
+WWW 0.8 requires Core 0.7. If a client leaves during an upload,
+C<< await $receive->() >> now raises an exception. If the client leaves
+while you are sending a response, the first affected C<< await $send->(...) >>
+does the same. Both Futures fail with category C<pagi.disconnected> and
+the scope's disconnect reason as the first detail.
+
+    Operation                WWW 0.7                WWW 0.8
+    Interrupted HTTP read    http.disconnect        failed Future
+    Interrupted SSE read     sse.disconnect         failed Future
+    Interrupted send         could succeed          failed Future
+    WebSocket peer Close     websocket.disconnect   websocket.disconnect
+
+=head2 Application authors
+
+Suppose your upload handler returned when it saw C<http.disconnect>.
+If the caller takes a normal return to mean the import succeeded, it
+can commit a partial upload. Read through the final C<http.request>,
+including any bytes on that event.
+
+    use v5.40;
+    use Future::AsyncAwait;
+
+    async sub read_upload ($receive) {
+        my $body = '';
+        while (1) {
+            my $event = await $receive->();
+            die "Incomplete upload\n" unless $event->{type} eq 'http.request';
+            $body .= $event->{body} // '';
+            return $body unless $event->{more};
+        }
+    }
+
+An interrupted read fails at C<await>. The event check handles a
+different case. If another part of the application finishes the response
+early, C<http.disconnect> still reports a clean end to the scope.
+Only a final request event tells you the upload is complete. The same
+distinction applies to C<sse.request> and C<sse.disconnect>.
+
+For a short list of lines you already have, await each send. If one
+fails, the loop stops there. Here an empty list gets an empty body.
+
+    use v5.40;
+    use Future::AsyncAwait;
+
+    async sub send_lines ($send, @lines) {
+        await $send->({ type => 'http.response.start', status => 200 });
+        do {
+            my $body = @lines ? shift(@lines) . "\n" : '';
+            await $send->({
+                type => 'http.response.body', body => $body,
+                more => @lines ? 1 : 0,
+            });
+        } while (@lines);
+    }
+
+Use C<is_connected> before starting expensive work you can skip.
+A client can leave between the check and the send. A failed send
+can have delivered some or all of a line, so replaying it can duplicate
+output. For a source that can wait indefinitely, arrange a wakeup with
+C<on_end>. See L<PAGI::Cookbook/Detecting client disconnect>.
+
+=head2 Framework authors
+
+An application written for 0.7 can skip cleanup after an C<await> that
+now fails. Put cleanup on both success and failure paths. Let a failed
+read reach the owner of the transaction before recovering. A middleware
+that only counts departures can use C<on_disconnect> without reading
+the body. See L<PAGI::Cookbook/Handling one failure category>.
+
+In the other direction, a 0.8 application on a 0.7 server can keep
+working after a discarded send, and an interrupted upload can still
+deliver C<http.disconnect>. If you support both versions, check
+C<< $scope->{pagi}{spec_version} >> at the boundary. An omitted WWW
+version means C<0.1>. An older server cannot tell you exactly which
+send it discarded.
+
+=head2 Server implementers
+
+Advertise C<version> C<'0.7'> for Core and C<spec_version> C<'0.8'>
+for HTTP, WebSocket and SSE once you implement both contracts.
+The lifespan sub-spec stays at C<'0.3'>. Set the reason before waking
+readers. Fail interrupted sends as soon as their resources are safe
+to release. A send attempted after an abnormal end fails on a later
+event-loop turn. Keep the application alive through cleanup. See
+L<PAGI::Spec/Send Completion Contract> and
+L<PAGI::Spec::Www/"Interrupted I/O">.
+
 =head1 0.6 TO 0.7
 
 Sub-spec 0.7 lets an application issue a send before an earlier one has
 resolved, requires the server to keep a scope's sends in order, and adds
-C<cancel_on_end> to the connection object. Those are new server
+removable connection and watermark callbacks. Those are new server
 requirements, so C<spec_version> moves to C<'0.7'>.
 
 =head2 Application authors
@@ -28,8 +117,20 @@ issued behind pending sends takes effect after them. Under 0.6 or earlier,
 wait for each send to finish before issuing the next. Those versions
 leave the effect of overlapping sends unspecified.
 
-Use the connection to stop a disposable read or timer when the scope
-ends. After starting an HTTP response, read one chunk at a time until
+If you ignore the return value of C<on_disconnect>, C<on_complete>,
+C<on_end>, C<on_high_water> or C<on_drain>, your code can stay as it is.
+Each call returns a registration. If you chained watermark calls, split
+them into separate calls on the transport.
+
+    my $high  = $transport->on_high_water(sub { $feed->pause });
+    my $drain = $transport->on_drain(sub { $feed->resume });
+
+    # If this feed ends before the stream does
+    $high->remove;
+    $drain->remove;
+
+For a private idle subscription, register its wakeup with C<on_end>.
+A finite read can finish normally. After starting an HTTP response, read one chunk at a time until
 the source returns a Future that resolves to C<undef>. A result can
 arrive even as the connection closes, so check again before sending.
 
@@ -38,7 +139,7 @@ arrive even as the connection closes, so check again before sending.
 
     async sub stream_body ($conn, $send, $source) {
         while ($conn->is_connected) {
-            my $chunk = await $conn->cancel_on_end(sub { $source->next_chunk });
+            my $chunk = await $source->next_chunk;
             last unless $conn->is_connected && defined $chunk;
             await $send->({ type => 'http.response.body', body => $chunk, more => 1 });
         }
@@ -54,9 +155,9 @@ Close or a synthetic ending.
 
 A helper that serializes its sends only to satisfy the old rule can stop on
 a 0.7 scope. Gate on C<spec_version> if the framework also runs on older
-servers. C<cancel_on_end> is present on a scope reporting C<0.7> or
-later; anything that supplies its own C<pagi.connection> (a test client, a
-wrapper) must provide it too.
+servers. Test clients and wrappers must return the registration from
+each connection or watermark callback they expose. When switching
+subscriptions, remove the old registrations even on error.
 
 Middleware that reads the headers an application sent compares their names
 case-insensitively: they SHOULD be lowercase, and no longer MUST be.
@@ -107,12 +208,10 @@ C<websocket.close> or C<sse.close> still fails, and sends pending when the
 connection closes still settle at once. Report C<< version => '0.6' >> once
 this holds.
 
-Implement C<cancel_on_end> as L<PAGI::Spec::Www/"Connection Object
-Interface"> specifies, and settle pending calls in the end delivery as
-L<PAGI::Spec::Www/"State Transition Order"> describes. Keep the pending calls
-in a structure the scope owns and remove each one when it settles: building
-each call on a fresh C<end_future> observer leaves one callback per call on
-the scope's end.
+Return a registration from C<on_disconnect>, C<on_complete> and C<on_end>,
+and from C<on_high_water> and C<on_drain> if implemented. Release cancelled
+Future observers promptly and preserve notification order during removal.
+See L<PAGI::Spec::Www/Removing a callback>.
 
 =head1 0.5 TO 0.6
 
@@ -146,17 +245,8 @@ has already obtained.
         return $lookup->get;
     }
 
-With 0.7 the connection manages the disposable lookup directly.
-
-    use v5.40;
-    use Future::AsyncAwait;
-
-    async sub lookup_quota ($scope, $quota) {
-        my $conn = $scope->{'pagi.connection'};
-        my $result = await $conn->cancel_on_end(sub { $quota->lookup($scope) });
-        return unless $conn->is_connected;
-        return $result;
-    }
+Use this race only if the lookup is private and safe to abandon.
+A pending send, a wrapped receive or a transaction may still owe work.
 
 C<disconnect_future> returns a fresh Future on every call. Cancelling it
 leaves other observers alone. Register C<on_complete> and

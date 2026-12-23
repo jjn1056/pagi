@@ -102,13 +102,21 @@
     function handleWebSocketMessage(data) {
         switch (data.type) {
             case 'queue_state':
-                // Initial state
+                // Initial state or a fresh snapshot after a backlog.
                 state.jobs = {};
                 data.jobs.forEach(job => state.jobs[job.id] = job);
                 state.jobTypes = data.job_types || [];
                 updateStats(data.stats);
                 updateWorkerStats(data.worker);
                 renderJobTypes();
+                if (state.selectedJobId) {
+                    const job = state.jobs[state.selectedJobId];
+                    if (!job) state.selectedJobId = null;
+                    if (!job || ['completed', 'failed', 'cancelled'].includes(job.status)) {
+                        connectSSE(null);
+                    }
+                    renderJobDetails(state.selectedJobId);
+                }
                 renderJobList();
                 break;
 
@@ -199,11 +207,6 @@
             case 'worker_stats':
                 // Update worker stats from broadcast
                 updateWorkerStats(data.data);
-                break;
-
-            case 'ping':
-                // Respond to server ping
-                sendWebSocket({ type: 'pong', ts: data.ts });
                 break;
         }
     }

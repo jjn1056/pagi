@@ -1,8 +1,10 @@
-use strict;
-use warnings;
+use v5.40;
 use utf8;
 use Future::AsyncAwait;
 use Encode qw(decode_utf8 encode_utf8);
+use HTML::Escape qw(escape_html);
+use URI::Escape qw(uri_escape_utf8);
+use WWW::Form::UrlEncoded qw(parse_urlencoded);
 
 # =============================================================================
 # PAGI UTF-8 Round-Trip Test Demo
@@ -27,49 +29,40 @@ use Encode qw(decode_utf8 encode_utf8);
 #
 # =============================================================================
 
-my $app = async sub {
-    my ($scope, $receive, $send) = @_;
-
+my $app = async sub ($scope, $receive, $send) {
     die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'http';
 
-    my $echo = '';
-    my $source = '';
-    
-    # 1. PATH: Check for /echo/{value}
+    my ($echo, $source);
     if ($scope->{path} =~ m{^/echo/(.+)$}) {
         $echo = $1;  # Already decoded per PAGI spec
         $source = 'path';
     }
-    # 2. QUERY STRING: ?text={value}
-    elsif (($scope->{query_string} // '') =~ /text=([^&]*)/) {
-        $echo = _uri_decode($1);
+    elsif (defined($echo = _form_text($scope->{query_string} // ''))) {
         $source = 'query string';
     }
-    # 3. POST BODY: text={value}
     elsif ($scope->{method} eq 'POST') {
         my $body = '';
         while (1) {
             my $event = await $receive->();
-            return if $event->{type} eq 'http.disconnect';
+            die "Incomplete HTTP body\n" unless $event->{type} eq 'http.request';
             $body .= $event->{body} // '';
             last unless $event->{more};
         }
-        if ($body =~ /text=(.*)/) {
-            $echo = _uri_decode($1);
-            $source = 'POST body';
-        }
+        $echo = _form_text($body);
+        $source = 'POST body';
     }
-    
+
     # Build echo section
     my $echo_section = '';
     if (length $echo) {
         my $chars = length($echo);
         my $bytes = length(encode_utf8($echo));
         my $codepoints = join ' ', map { sprintf 'U+%04X', ord($_) } split //, $echo;
+        my $escaped = escape_html($echo);
         $echo_section = <<"ECHO";
 <div style="background: #e8f5e9; padding: 1em; margin: 1em 0; border-radius: 4px;">
   <h2>Echo (from $source):</h2>
-  <pre style="font-size: 1.5em;">$echo</pre>
+  <pre style="font-size: 1.5em;">$escaped</pre>
   <p>Characters: $chars | UTF-8 bytes: $bytes</p>
   <p>Codepoints: $codepoints</p>
 </div>
@@ -79,7 +72,7 @@ ECHO
     # Build path test links
     my @path_samples = ('λ', '🔥', '中文', '♥', 'café');
     my $path_links = join ' | ', map {
-        my $encoded = _uri_encode($_);
+        my $encoded = uri_escape_utf8($_);
         qq{<a href="/echo/$encoded">$_</a>}
     } @path_samples;
     
@@ -129,20 +122,11 @@ HTML
     });
 };
 
-sub _uri_decode {
-    my ($str) = @_;
-
-    $str =~ s/\+/ /g;
-    $str =~ s/%([0-9A-Fa-f]{2})/chr(hex($1))/eg;
-    return decode_utf8($str);
-}
-
-sub _uri_encode {
-    my ($str) = @_;
-
-    my $bytes = encode_utf8($str);
-    $bytes =~ s/([^A-Za-z0-9\-._~])/sprintf("%%%02X", ord($1))/eg;
-    return $bytes;
+sub _form_text ($fields) {
+    for my ($name, $value) (parse_urlencoded($fields)) {
+        return decode_utf8($value) if $name eq 'text';
+    }
+    return;
 }
 
 $app;

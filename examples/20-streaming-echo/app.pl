@@ -1,12 +1,9 @@
-use v5.26;
+use v5.40;
 use Future::AsyncAwait;
-use Future::IO;
-use Future::Selector;
+use Math::BigInt;
 
-async sub app {
-    my ($scope, $receive, $send) = @_;
+async sub app ($scope, $receive, $send) {
     die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'http';
-    my $conn = $scope->{'pagi.connection'};
 
     await $send->({
         type    => 'http.response.start',
@@ -14,60 +11,38 @@ async sub app {
         headers => [ [ 'content-type', 'text/plain' ] ],
     });
 
-    my ($total, $count, $buffer) = (0, 0, '');
+    my ($count, $total, $buffer) = (0, Math::BigInt->new(0), '');
+    while (1) {
+        my $event = await $receive->();
+        die "Incomplete HTTP body\n" unless $event->{type} eq 'http.request';
+        $buffer .= $event->{body} // '';
 
-    return unless $conn->is_connected;
+        # A chunk can end halfway through a number. Save the last piece
+        # for the next read, even if it's empty. At EOF use every line.
+        my @lines = split /\n/, $buffer, -1;
+        $buffer = pop(@lines) // '' if $event->{more};
 
-    my ($input, $tick);
-    my $loop = (async sub {
-        my $selector = Future::Selector->new;
-        my $n = 0;
-        $selector->add(data => 'input', f => $input = $receive->());
-        $selector->add(data => 'tick', f => $tick = Future::IO->sleep(1));
-
-        while ($conn->is_connected) {
-            my %ready = await $selector->select;
-            last unless $conn->is_connected;
-
-            # EOF takes precedence if a timer is ready in the same batch.
-            if ($ready{input}) {
-                my $event = $input->get;
-                return 0 if $event->{type} eq 'http.disconnect';
-                $buffer .= $event->{body} // '';
-                while ($conn->is_connected && $buffer =~ s/\A\s*(-?\d+)\s*\n//) {
-                    my $number = $1;
-                    $total += $number;
-                    ++$count;
-                    await $send->({ type => 'http.response.body', body => "got $number, total $total\n", more => 1 });
-                }
-                last unless $event->{more} && $conn->is_connected;
-                $selector->add(data => 'input', f => $input = $receive->());
-            }
-
-            if ($ready{tick} && $conn->is_connected) {
-                ++$n;
-                await $send->({ type => 'http.response.body', body => "tick $n: $count numbers so far\n", more => 1 });
-                last unless $conn->is_connected;
-                $selector->add(data => 'tick', f => $tick = Future::IO->sleep(1));
-            }
+        for my $line (@lines) {
+            next if $line =~ /^\s*$/a;
+            my ($number) = $line =~ /^\s*(-?[0-9]+)\s*$/a
+                or die "Expected an integer\n";
+            ++$count;
+            $total += $number;
+            await $send->({
+                type => 'http.response.body',
+                body => "got $number, total $total\n",
+                more => 1,
+            });
         }
-        return 1;
-    })->();
-
-    # The loop owns both waits. Release them on success, failure or cancellation.
-    $loop->on_ready(sub {
-        $input->cancel if $input && !$input->is_ready;
-        $tick->cancel if $tick && !$tick->is_ready;
-    });
-
-    return unless await $loop;
-    # Input may have failed during the last send, before the peer left.
-    $input->get if $input && $input->is_failed;
-    unless ($conn->is_connected) {
-        warn "running total stopped after $count numbers: " . $conn->disconnect_reason . "\n";
-        return;
+        last unless $event->{more};
     }
-    await $send->({ type => 'http.response.body', body => "done: $count numbers, total $total\n", more => 0 });
+
+    my $unit = $count == 1 ? 'number' : 'numbers';
+    await $send->({
+        type => 'http.response.body',
+        body => "done: $count $unit, total $total\n",
+        more => 0,
+    });
 }
 
 \&app;

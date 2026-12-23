@@ -1,6 +1,8 @@
 # Run this example with the reference server:
 #   pagi-server app.pl --port 5021
-requires 'perl', '5.024';
+requires 'perl', '5.040';
+requires 'Future', '0.33';
 requires 'Future::AsyncAwait';
 requires 'Future::IO';
+requires 'WWW::Form::UrlEncoded';
 requires 'PAGI::Server';   # the reference server (provides pagi-server)

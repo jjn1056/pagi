@@ -1,10 +1,9 @@
 # 13 – Flow Control (conflation under backpressure)
 
-A high-frequency SSE feed that **conflates** under backpressure: it reads
-`$scope->{'pagi.transport'}` and, when the client falls behind, *skips* stale
-readings so a slow client always gets the freshest one instead of a growing
-backlog. `pagi.transport` is the server-side analogue of the browser's
-`WebSocket.bufferedAmount`.
+This SSE feed uses `$scope->{'pagi.transport'}` to see how many bytes the
+server has queued for a client. When the backlog grows, the app skips new
+readings to give the buffer time to drain. The app can't retract older
+readings already queued for delivery.
 
 This is the conflation recipe from `PAGI::Cookbook` ("Flow Control"), shown over
 SSE so you can try it with `curl`. The cookbook's version uses WebSocket; the
@@ -26,33 +25,60 @@ curl -N -H "Accept: text/event-stream" http://localhost:5000/
 
 The server log shows `[healthy] sent=… skipped=0`.
 
-**3. Slow client — watch it conflate.** Throttle the reader so it falls behind
-(here with `pv`, ~2 KB/sec). After a few seconds the client's read backlog
-builds and the server log flips to `CONFLATING`, with the skipped count
-climbing:
+**3. Slow client — watch it conflate.** Limit the reader to about 2 KB/s.
+When the server's output buffer crosses the threshold, look for
+`CONFLATING` and a rising `skipped` count.
 
 ```bash
-curl -N -H "Accept: text/event-stream" http://localhost:5000/ | pv -qL 2000
+curl -N --limit-rate 2000 -H "Accept: text/event-stream" http://localhost:5000/
 ```
 
 ```
-[CONFLATING] sent=12 skipped=137 buffered=33792
+[CONFLATING] sent=… skipped=… buffered=…
 ```
-
-The client keeps receiving fresh readings; the stale ones in between are dropped
-rather than queued. (No `pv`? Any slow consumer works — e.g. pipe into a script
-that sleeps between reads.)
 
 ## How it works
 
-The handler waits for each reading with `cancel_on_end`. A disconnect
-cancels the pending reading. The handler awaits each send directly.
+Each simulated reading takes 20 ms. The handler checks the connection
+after each reading. If it sends the reading, it waits for that send to
+finish before taking the next sample.
 
 `buffered_amount` reports the bytes queued for the client but not yet on the
-wire. The app skips a send whenever that exceeds half of `high_water_mark`, so it
-never even reaches the point where the server would block the send. The same
-handle also offers `on_high_water` / `on_drain` callbacks for sources you can't
-pace by skipping — see the cookbook.
+wire. The app skips a send whenever that exceeds half of `high_water_mark`.
+If the server supplies only `buffered_amount`, the app uses 32 KiB. Without
+`pagi.transport`, it relies on awaiting each send. See the cookbook for
+sources that can pause and resume using `on_high_water` and `on_drain`.
+
+## Raw ASGI
+
+**PAGI advantage.** Both apps take one reading at a time and await each
+send. With `pagi.transport`, Perl can skip a reading before the server
+starts delaying writes. Standard ASGI has no buffered byte count, so
+Python sends each reading and lets the server slow down the loop.
+
+```python
+while not gone.done():
+    reading = await current_reading()
+    if gone.done():
+        break
+    body = f"event: reading\ndata: {reading}\n\n".encode()
+    await send({"type": "http.response.body", "body": body, "more_body": True})
+```
+
+Throttle the client as above. When the write buffer fills,
+[Uvicorn delays the return from `send`](https://uvicorn.dev/server-behavior/#write-flow-control).
+Watch the time between Python's log lines grow. Each line represents
+50 completed sends. The only background task listens for `http.disconnect`.
+
+A sensor that keeps producing readings during a slow send would need a
+different design in either language. For example, a separate sampler
+could keep just the newest unsent reading in a one-slot queue.
+
+[Python](app.py) · [Perl](app.pl) · [Setup and comparison](../README.md#raw-asgi)
+
+```sh
+python -m uvicorn --app-dir examples/13-flow-control app:app --port 5000 --lifespan off
+```
 
 ## Spec References
 

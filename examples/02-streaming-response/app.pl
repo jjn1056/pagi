@@ -6,17 +6,16 @@
 # Note: Safari buffers chunked responses until complete (WebKit limitation).
 # Use SSE or WebSockets for cross-browser progressive rendering.
 
-use strict;
-use warnings;
+use v5.40;
 use Future::AsyncAwait;
 use Future::IO;
 
-async sub app {
-    my ($scope, $receive, $send) = @_;
-
+async sub app ($scope, $receive, $send) {
     die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'http';
     my $conn = $scope->{'pagi.connection'};
-    return unless $conn->is_connected;
+    $conn->on_disconnect(sub ($reason, $detail) {
+        warn "Client left early: $reason\n";
+    });
 
     # Start the response with chunked encoding and trailers
     await $send->({
@@ -26,20 +25,22 @@ async sub app {
         trailers => 1,
     });
 
-    for my $n (1 .. 3) {
-        await $conn->cancel_on_end(sub { Future::IO->sleep(1) }) if $n > 1;
-        last unless $conn->is_connected;
-        await $send->({ type => 'http.response.body', body => "Chunk $n\n", more => 1 });
+    my $chunks = 3;
+    for my $n (1 .. $chunks) {
+        my $more = $n < $chunks ? 1 : 0;
+        await $send->({
+            type => 'http.response.body',
+            body => "Chunk $n\n",
+            more => $more,
+        });
+
+        # This sleep is deliberately unguarded. If the client leaves, it
+        # still runs. A second is cheap here. Your app might check
+        # $conn->is_connected before generating an expensive chunk, but
+        # still finish a required audit write.
+        await Future::IO->sleep(1) if $more;
     }
 
-    # The end of the response, and its trailer, say the body is complete, so
-    # they go only to a client that is still there.
-    unless ($conn->is_connected) {
-        warn "Client left early: " . ($conn->disconnect_reason // 'unknown') . "\n";
-        return;
-    }
-    await $send->({ type => 'http.response.body', body => '', more => 0 });
-    return unless $conn->is_connected;
     await $send->({
         type    => 'http.response.trailers',
         headers => [ [ 'x-stream-complete', '1' ] ],

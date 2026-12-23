@@ -1,4 +1,5 @@
-requires 'perl', '5.024';
+requires 'perl', '5.040';
+requires 'Future';
 requires 'Future::AsyncAwait';
 requires 'Future::IO';
 requires 'PAGI::Server';

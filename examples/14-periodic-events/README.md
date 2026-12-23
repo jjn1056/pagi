@@ -1,57 +1,68 @@
 # 14 – Periodic Events
 
-A periodic background event source, **rooted in the lifespan scope**. Every
-interval the source produces a "tick" and delivers it to whoever is currently
-listening. It shows how to model your own events as Futures and run long-lived
-background work correctly — without ever naming an event loop.
+The worker publishes a tick every two seconds and counts a heartbeat every
+five seconds. Open two requests to `/next` and close one. The other request
+still gets its tick. Both timers keep running even when nobody is listening.
 
-The key idea: an event-driven app is a **tree of futures**. The source lives in
-a `Future::Selector` held by the lifespan handler, which the server keeps alive
-for the whole life of the app — so it is a real branch of the tree. Nothing is
-pinned in a file-scoped variable, so nothing is silently dropped, and because the
-selector propagates failures, a crashing source surfaces (the server logs it)
-rather than vanishing.
+The lifespan handler owns both loops. Each call to `every` returns a Future
+that stays pending across ticks. The example expects the two standard
+lifespan events, startup followed by shutdown.
 
-> **Anti-pattern, for contrast:** starting the source at file scope and keeping
-> it alive in an `our` (or a bare `my`, which is worse — it is garbage-collected
-> as soon as the app file finishes loading, dying with a cryptic *"lost its
-> returning future"* warning). That is a future with no parent in the tree. Give
-> it a parent instead: the lifespan scope.
+```perl
+await Future->wait_any(
+    every(2, sub { $hub->publish }),
+    every(5, sub { $hub->beat }),
+    $receive->(),  # lifespan.shutdown
+);
+```
 
-The timer is a `Future::IO->sleep`, not an `IO::Async` timer, so the app does not
-assume any particular loop.
+`wait_any` cancels the remaining work when one Future finishes. That fits
+here because the worker can stop both timers on shutdown. If either loop
+fails, the other stops and the error reaches the lifespan handler. Each
+loop uses `Future::IO->sleep` so the server can choose the event loop.
 
 ## Routes
 
 - `GET /` – returns the current `count` (ticks) and `beats` (the second source)
   immediately.
-- `GET /next` – *listens* for the next tick (long-poll): it calls
-  `$hub->next_tick` to get a `Future` the background source resolves on the next
-  tick, and awaits it. Non-blocking, so other requests are served while this one
-  waits.
-- `GET /stream` emits one NDJSON line (`{"tick":N}`) per tick. The handler
-  uses `cancel_on_end` for the next tick and awaits each send directly.
-  A disconnect releases the pending subscription. A send that has already
-  started can still finish or report an error.
+- `GET /next` waits for the next tick, replies once and returns.
+- `GET /stream` sends ticks as NDJSON lines (`{"tick":N}`). It subscribes again
+  after each send finishes. A slow viewer misses ticks during that send.
 
-The lifespan handler owns two timers. One wakes tick subscribers every
-two seconds, the other updates `beats` every five seconds. One selector
-keeps both timers running independently. Shutdown stops both. Compare
-[example 17](../17-event-middleware/README.md) when other middleware
-needs to see ticks through `$receive`.
+Both routes wait for the same tick. Each viewer gets its own end observer.
+
+```perl
+my $tick = await Future->wait_any(
+    also => $hub->next_tick,
+    $conn->end_future,
+);
+last unless $conn->is_connected;
+```
+
+`also =>` protects the Future that follows it. If one viewer leaves,
+the worker can still deliver the tick to everyone else. If the tick
+arrives first, `wait_any` cancels that viewer's end observer. Create a
+fresh observer on the next iteration. Await each send separately so
+any middleware can finish or report an error.
 
 ## Sharing state with the background source
 
-The source and the request handlers rendezvous through a small **hub object**
-stored once in `$scope->{state}` at startup. This is deliberate. Each request
-scope gets a **shallow copy** of the lifespan `state`: the top-level keys are
-private to that copy, but the *values* (object references) are shared. So we
-store one hub and reach it through that shared reference — we never *replace* a
-top-level `state` key (e.g. `$state->{count}++` in a request would change only
-that request's copy and silently desync the rest). The hub encapsulates the
-rule: it owns its waiter list and only ever mutates it in place.
+Each request gets a shallow copy of the lifespan `state`. The worker
+stores a single `TickHub` there, so every copy points to the same hub.
+The first viewer to ask for a tick creates a Future. Other viewers
+share it. The hub removes it **before** calling `done`, so a viewer
+that resumes inside `done` can immediately ask for the next tick.
 
-Requires Perl 5.26 or newer and `Future::Selector`. See the local [cpanfile](cpanfile).
+A pending tick can retain a callback record for each departed viewer
+until it fires. Here that normally takes at most two seconds. For a
+source that can stay quiet indefinitely, use a subscription you can
+remove on disconnect.
+
+Compare [example 17](../17-event-middleware/README.md) when middleware
+needs to deliver ticks through `$receive`.
+
+Requires Perl 5.40 or newer and [Future 0.51 or newer](https://metacpan.org/pod/Future#CONVERGENT-FUTURES).
+See the local [cpanfile](cpanfile).
 
 ## Quick Start
 
@@ -102,11 +113,34 @@ The moment there is more than one process, an in-memory hub stops being shared:
 - **Multiple nodes** (e.g. scaling pods on Kubernetes): the same thing across
   hosts — nothing in `$scope->{state}` crosses a process or a machine boundary.
 
-To fan one event source out to every worker and every node, publish through an
-external broker instead of an in-memory hub — e.g. `PAGI::Middleware::Channels`
-with its Redis backend, which keeps the same `subscribe`/`publish` shape this
-example hand-rolls. See `PAGI::EventLoops` for the in-process pattern and where
-the broker takes over.
+To share one feed across workers or hosts, use a source they can all
+reach, such as a message broker.
+
+## Raw ASGI
+
+**Same.** Viewers waiting for the same tick share a Future. Close one of two
+requests to `/next` and the other still gets the tick.
+
+```python
+tick = hub.next_tick
+# wait leaves the worker's Future alone when this viewer exits.
+await asyncio.wait({tick, gone}, return_when=asyncio.FIRST_COMPLETED)
+if gone.done():
+    return gone.result()
+data = {"tick": tick.result()}
+```
+
+[asyncio.wait](https://docs.python.org/3/library/asyncio-task.html#asyncio.wait)
+leaves both inputs alone and removes its callbacks when the wait ends.
+Python keeps a task reading for `http.disconnect` across ticks. Perl
+protects the shared tick with `also =>` and asks the connection for a
+fresh end observer on each wait.
+
+[Python](app.py) · [Perl](app.pl) · [Setup and comparison](../README.md#raw-asgi)
+
+```sh
+python -m uvicorn --app-dir examples/14-periodic-events app:app --port 5014 --lifespan on
+```
 
 ## Spec References
 

@@ -3,20 +3,16 @@
 Streams `text/event-stream` data by emitting:
 - `sse.start` (replaces `http.response.start` for SSE).
 - Multiple `sse.send` events with UTF-8 text payloads.
-- `sse.close` only when every event went: a stream cut short does not claim
-  to be complete.
+- `sse.close` after the last successful send.
 
-## Why wrap the sleep in `cancel_on_end`?
+## What if the client leaves?
 
-The one-second timer stands in for expensive work, such as fetching
-this subscriber’s next update from a remote service. If the subscriber
-leaves, `cancel_on_end` cancels the pending Future and wakes the handler.
-The `is_connected` check alone would prevent the send, but the handler
-would still have to wait for the lookup to finish.
+The handler lets the one-second pause finish. If the client left, the
+next send fails with `pagi.disconnected`. The handler stops there,
+so it never sends `sse.close` for a stream cut short.
 
-Only wrap work you can safely abandon. Other subscribers may still need
-a shared lookup. The handler awaits each send separately because
-middleware may still need to finish work or report an error.
+If the next tick could be minutes away, see [SSE endings](../21-sse-endings/README.md)
+for how to interrupt the timer on disconnect.
 
 ## Quick Start
 
@@ -52,6 +48,33 @@ const es = new EventSource('http://localhost:5000/');
 es.addEventListener('tick', (e) => console.log('tick:', e.data));
 es.addEventListener('done', (e) => { console.log('done:', e.data); es.close(); });
 es.onerror = () => console.log('Connection lost');
+```
+
+## Raw ASGI
+
+**PAGI advantage.** Three fixed messages make manual SSE framing look easy. Try putting a
+newline in a reading. The Python app would have to prefix each data line
+and finish the event with a blank line. PAGI accepts the event and data
+separately and gives the server that job.
+
+```python
+# These are fixed, single-line values.
+for event, data in [("tick", "1"), ("tick", "2"), ("done", "finished")]:
+    await asyncio.sleep(1)
+    body = f"event: {event}\ndata: {data}\n\n".encode()
+    await send({"type": "http.response.body", "body": body, "more_body": True})
+await send({"type": "http.response.body", "body": b""})
+```
+
+Both versions let the short sleep finish. On an ASGI server that silently
+discards late writes this finite feed may run to completion after the tab
+closes. [Example 21](../21-sse-endings/README.md#raw-asgi) watches for a
+disconnect during the pause.
+
+[Python](app.py) · [Perl](app.pl) · [Setup and comparison](../README.md#raw-asgi)
+
+```sh
+python -m uvicorn --app-dir examples/05-sse-broadcaster app:app --port 5000 --lifespan off
 ```
 
 ## Spec References

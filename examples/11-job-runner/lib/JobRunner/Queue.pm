@@ -1,17 +1,18 @@
 package JobRunner::Queue;
 
-use strict;
-use warnings;
+use v5.40;
 
 use Exporter 'import';
+use Future;
+use Future::IO;
+use Future::Queue 0.52;
 use Time::HiRes qw(time);
-use Scalar::Util qw(weaken);
 
 our @EXPORT_OK = qw(
-    create_job get_job get_all_jobs update_job cancel_job
-    get_pending_jobs get_running_jobs
-    pop_next_job complete_job fail_job
-    update_progress get_progress
+    create_job get_job get_all_jobs cancel_job
+    get_pending_jobs
+    open_queue close_queue start_job complete_job fail_job
+    update_progress
     add_queue_subscriber remove_queue_subscriber broadcast_queue_event
     add_job_subscriber remove_job_subscriber broadcast_job_event
     get_queue_stats clear_completed_jobs
@@ -19,15 +20,13 @@ our @EXPORT_OK = qw(
 
 # Job storage
 my %jobs;               # job_id => job hashref
-my @pending_queue;      # Ordered list of pending job IDs
-my %running_jobs;       # job_id => 1 (currently executing)
+my ($queue, $dispatch);
+my @submitted;          # IDs submitted during this turn of the loop
 my $job_counter = 0;    # Auto-incrementing job ID
 
 # Subscribers for real-time updates
 my %queue_subscribers;  # subscriber_id => send_cb (for queue-wide events)
 my %job_subscribers;    # job_id => { subscriber_id => send_cb } (for per-job progress)
-
-# Event loop reference
 
 # Job statuses
 use constant {
@@ -37,15 +36,13 @@ use constant {
     STATUS_FAILED    => 'failed',
     STATUS_CANCELLED => 'cancelled',
 };
+my %finished = map { $_ => 1 } (STATUS_COMPLETED, STATUS_FAILED, STATUS_CANCELLED);
 
 #
 # Job Lifecycle
 #
 
-sub create_job {
-    my ($type, $params) = @_;
-    $params //= {};
-
+sub create_job ($type, $params //= {}) {
     my $job_id = ++$job_counter;
 
     my $job = {
@@ -62,59 +59,37 @@ sub create_job {
     };
 
     $jobs{$job_id} = $job;
-    push @pending_queue, $job_id;
 
-    broadcast_queue_event('job_created', _job_summary($job));
+    # A push can resume a worker immediately. Let the caller finish
+    # creating the job and build its pending response first.
+    if ($queue) {
+        push @submitted, $job_id;
+        $dispatch //= Future::IO->sleep(0)->on_done(sub {
+            undef $dispatch;
+            $queue->push(splice @submitted);
+        });
+    }
+
+    broadcast_queue_event('job_created', { %$job });
 
     return $job_id;
 }
 
-sub get_job {
-    my ($job_id) = @_;
-
+sub get_job ($job_id) {
     return $jobs{$job_id};
 }
 
 sub get_all_jobs {
-    my () = @_;
-
-    return [ map { _job_summary($_) } values %jobs ];
+    return [ map { +{ %$_ } } values %jobs ];
 }
 
-sub update_job {
-    my ($job_id, $updates) = @_;
-
-    my $job = $jobs{$job_id} or return;
-
-    for my $key (keys %$updates) {
-        $job->{$key} = $updates->{$key};
-    }
-
-    return $job;
-}
-
-sub cancel_job {
-    my ($job_id) = @_;
-
+sub cancel_job ($job_id) {
     my $job = $jobs{$job_id} or return 0;
 
-    # Can only cancel pending or running jobs
-    return 0 if $job->{status} eq STATUS_COMPLETED
-             || $job->{status} eq STATUS_FAILED
-             || $job->{status} eq STATUS_CANCELLED;
-
-    my $was_pending = $job->{status} eq STATUS_PENDING;
+    return 0 if $finished{$job->{status}};
 
     $job->{status} = STATUS_CANCELLED;
     $job->{completed_at} = time();
-
-    # Remove from pending queue if it was pending
-    if ($was_pending) {
-        @pending_queue = grep { $_ != $job_id } @pending_queue;
-    }
-
-    # Remove from running if it was running
-    delete $running_jobs{$job_id};
 
     broadcast_queue_event('job_cancelled', { job_id => $job_id });
     broadcast_job_event($job_id, 'cancelled', { job_id => $job_id });
@@ -127,26 +102,31 @@ sub cancel_job {
 #
 
 sub get_pending_jobs {
-    my () = @_;
-
-    return [ @pending_queue ];
+    return [ sort { $a <=> $b }
+        grep { $jobs{$_}{status} eq STATUS_PENDING } keys %jobs ];
 }
 
-sub get_running_jobs {
-    my () = @_;
-
-    return [ keys %running_jobs ];
+sub open_queue {
+    $queue = Future::Queue->new;
+    $queue->push(get_pending_jobs()->@*);
+    return $queue;
 }
 
-sub pop_next_job {
-    my () = @_;
+sub close_queue {
+    return unless $queue;
+    $dispatch->cancel if $dispatch;
+    undef $dispatch;
+    @submitted = ();
+    my $old = $queue;
+    undef $queue;
+    $old->finish;
+}
 
-    return unless @pending_queue;
+sub start_job ($job_id) {
+    # A queued ID can outlive a cancellation or a dashboard clear.
+    my $job = $jobs{$job_id} or return;
+    return unless $job->{status} eq STATUS_PENDING;
 
-    my $job_id = shift @pending_queue;
-    my $job = $jobs{$job_id} or return pop_next_job();  # Skip if job was deleted
-
-    $running_jobs{$job_id} = 1;
     $job->{status} = STATUS_RUNNING;
     $job->{started_at} = time();
     $job->{progress} = { percent => 0, message => 'Starting...' };
@@ -159,12 +139,8 @@ sub pop_next_job {
     return $job_id;
 }
 
-sub complete_job {
-    my ($job_id, $result) = @_;
-
+sub complete_job ($job_id, $result) {
     my $job = $jobs{$job_id} or return;
-
-    delete $running_jobs{$job_id};
 
     $job->{status} = STATUS_COMPLETED;
     $job->{result} = $result;
@@ -173,108 +149,52 @@ sub complete_job {
 
     my $duration = $job->{completed_at} - ($job->{started_at} // $job->{created_at});
 
-    broadcast_queue_event('job_completed', {
-        job_id   => $job_id,
-        result   => $result,
-        duration => $duration,
-    });
-
-    broadcast_job_event($job_id, 'complete', {
-        status   => STATUS_COMPLETED,
-        result   => $result,
-        duration => $duration,
-    });
+    my %details = (result => $result, duration => $duration);
+    broadcast_queue_event('job_completed', { job_id => $job_id, %details });
+    broadcast_job_event($job_id, 'complete', { status => STATUS_COMPLETED, %details });
 }
 
-sub fail_job {
-    my ($job_id, $error) = @_;
-
+sub fail_job ($job_id, $error) {
     my $job = $jobs{$job_id} or return;
-
-    delete $running_jobs{$job_id};
 
     $job->{status} = STATUS_FAILED;
     $job->{error} = $error;
     $job->{completed_at} = time();
 
-    broadcast_queue_event('job_failed', {
-        job_id => $job_id,
-        error  => $error,
-    });
-
-    broadcast_job_event($job_id, 'failed', {
-        status => STATUS_FAILED,
-        error  => $error,
-    });
+    broadcast_queue_event('job_failed', { job_id => $job_id, error => $error });
+    broadcast_job_event($job_id, 'failed', { status => STATUS_FAILED, error => $error });
 }
 
 #
 # Progress Tracking
 #
 
-sub update_progress {
-    my ($job_id, $percent, $message) = @_;
-
+sub update_progress ($job_id, $percent, $message) {
     my $job = $jobs{$job_id} or return;
 
-    $job->{progress} = {
-        percent => $percent,
-        message => $message,
-    };
-
-    broadcast_queue_event('job_progress', {
-        job_id  => $job_id,
-        percent => $percent,
-        message => $message,
-    });
-
-    broadcast_job_event($job_id, 'progress', {
-        percent => $percent,
-        message => $message,
-    });
-}
-
-sub get_progress {
-    my ($job_id) = @_;
-
-    my $job = $jobs{$job_id} or return;
-    return $job->{progress};
+    my %progress = (percent => $percent, message => $message);
+    $job->{progress} = { %progress };
+    broadcast_queue_event('job_progress', { job_id => $job_id, %progress });
+    broadcast_job_event($job_id, 'progress', { %progress });
 }
 
 #
 # Queue Subscribers (for WebSocket clients watching the queue)
 #
 
-sub add_queue_subscriber {
-    my ($id, $send_cb) = @_;
-
+sub add_queue_subscriber ($id, $send_cb) {
     $queue_subscribers{$id} = $send_cb;
 }
 
-sub remove_queue_subscriber {
-    my ($id) = @_;
-
+sub remove_queue_subscriber ($id) {
     delete $queue_subscribers{$id};
 }
 
-sub broadcast_queue_event {
-    my ($event_type, $data) = @_;
-
+sub broadcast_queue_event ($event_type, $data) {
     for my $id (keys %queue_subscribers) {
-        my $send_cb = $queue_subscribers{$id};
-        next unless $send_cb;
-
-        eval {
-            $send_cb->({
-                type => $event_type,
-                data => $data,
-            });
-        };
-
-        if ($@) {
-            # Remove dead subscriber
-            delete $queue_subscribers{$id};
-        }
+        my $send = $queue_subscribers{$id} or next;
+        try { $send->({ type => $event_type, data => $data }) }
+        catch ($error) { delete $queue_subscribers{$id} }
     }
 }
 
@@ -282,39 +202,26 @@ sub broadcast_queue_event {
 # Job Subscribers (for SSE clients watching specific jobs)
 #
 
-sub add_job_subscriber {
-    my ($job_id, $subscriber_id, $send_cb) = @_;
-
+sub add_job_subscriber ($job_id, $subscriber_id, $send_cb) {
     $job_subscribers{$job_id} //= {};
     $job_subscribers{$job_id}{$subscriber_id} = $send_cb;
 }
 
-sub remove_job_subscriber {
-    my ($job_id, $subscriber_id) = @_;
-
+sub remove_job_subscriber ($job_id, $subscriber_id) {
     return unless $job_subscribers{$job_id};
     delete $job_subscribers{$job_id}{$subscriber_id};
 
     # Clean up empty subscriber lists
-    delete $job_subscribers{$job_id} unless keys %{$job_subscribers{$job_id}};
+    delete $job_subscribers{$job_id} unless keys $job_subscribers{$job_id}->%*;
 }
 
-sub broadcast_job_event {
-    my ($job_id, $event_type, $data) = @_;
-
+sub broadcast_job_event ($job_id, $event_type, $data) {
     my $subs = $job_subscribers{$job_id} or return;
 
     for my $id (keys %$subs) {
-        my $send_cb = $subs->{$id};
-        next unless $send_cb;
-
-        eval {
-            $send_cb->($event_type, $data);
-        };
-
-        if ($@) {
-            delete $subs->{$id};
-        }
+        my $send = $subs->{$id} or next;
+        try { $send->($event_type, $data) }
+        catch ($error) { delete $subs->{$id} }
     }
 }
 
@@ -323,70 +230,17 @@ sub broadcast_job_event {
 #
 
 sub get_queue_stats {
-    my () = @_;
-
-    my $pending   = scalar @pending_queue;
-    my $running   = scalar keys %running_jobs;
-    my $completed = 0;
-    my $failed    = 0;
-    my $cancelled = 0;
-
-    for my $job (values %jobs) {
-        $completed++ if $job->{status} eq STATUS_COMPLETED;
-        $failed++    if $job->{status} eq STATUS_FAILED;
-        $cancelled++ if $job->{status} eq STATUS_CANCELLED;
-    }
-
-    return {
-        pending   => $pending,
-        running   => $running,
-        completed => $completed,
-        failed    => $failed,
-        cancelled => $cancelled,
-        total     => scalar keys %jobs,
-    };
+    my %counts = map { $_ => 0 } qw(pending running completed failed cancelled);
+    ++$counts{$_->{status}} for values %jobs;
+    return { %counts, total => scalar keys %jobs };
 }
 
 sub clear_completed_jobs {
-    my () = @_;
-
-    my @to_delete;
-
-    for my $job_id (keys %jobs) {
-        my $job = $jobs{$job_id};
-        if ($job->{status} eq STATUS_COMPLETED
-            || $job->{status} eq STATUS_FAILED
-            || $job->{status} eq STATUS_CANCELLED) {
-            push @to_delete, $job_id;
-        }
-    }
-
-    delete $jobs{$_} for @to_delete;
-
+    my @to_delete = grep { $finished{$jobs{$_}{status}} } keys %jobs;
+    delete @jobs{@to_delete};
     broadcast_queue_event('jobs_cleared', { count => scalar @to_delete });
 
     return scalar @to_delete;
-}
-
-#
-# Helper Functions
-#
-
-sub _job_summary {
-    my ($job) = @_;
-
-    return {
-        id         => $job->{id},
-        type       => $job->{type},
-        params     => $job->{params},
-        status     => $job->{status},
-        progress   => $job->{progress},
-        result     => $job->{result},
-        error      => $job->{error},
-        created_at => $job->{created_at},
-        started_at => $job->{started_at},
-        completed_at => $job->{completed_at},
-    };
 }
 
 1;

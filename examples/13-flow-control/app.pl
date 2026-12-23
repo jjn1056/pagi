@@ -1,30 +1,25 @@
-use strict;
-use warnings;
+use v5.40;
 use Future::AsyncAwait;
 use Future::IO;
 
 # Conflation under backpressure with pagi.transport.
 #
-# A high-frequency SSE feed that SKIPS stale readings when the client falls
-# behind, so a slow client always receives the freshest one instead of a growing
-# backlog of old ones. pagi.transport is the server-side analogue of the
-# browser's WebSocket.bufferedAmount.
+# Skip readings when the server's output buffer starts filling up. That
+# gives the backlog a chance to drain. Readings already queued stay queued.
 #
 # See PAGI::Cookbook ("Flow Control") and PAGI::Spec::Www ("Transport Flow
 # Control"). With a fast client nothing is skipped; throttle the client (see the
 # README) to watch the feed conflate.
 
 # Stand-in for a real high-frequency source (market data, a sensor, a metrics
-# stream): a fresh reading every 20ms, padded to ~2KB so a throttled client
+# stream): each reading takes 20ms, padded to ~2KB so a throttled client
 # builds a visible backlog within a few seconds.
 async sub current_reading {
     await Future::IO->sleep(0.02);
     return scalar(localtime) . ' ' . ('.' x 2000);
 }
 
-async sub app {
-    my ($scope, $receive, $send) = @_;
-
+async sub app ($scope, $receive, $send) {
     die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'sse';
 
     await $send->({
@@ -36,22 +31,17 @@ async sub app {
     my $conn = $scope->{'pagi.connection'};
     my $transport = $scope->{'pagi.transport'};   # undef if the server can't measure
 
-    my ($sent, $skipped, $iter) = (0, 0, 0);
+    my $has_mark = $transport && $transport->can('high_water_mark');
+    my ($sent, $skipped) = (0, 0);
 
     while ($conn->is_connected) {
-        my $reading = await $conn->cancel_on_end(\&current_reading);
+        my $reading = await current_reading();
         last unless $conn->is_connected;
-        $iter++;
 
-        # Conflate: skip this reading if the client is already behind -- it will
-        # get the next, fresher one. Threshold relative to the server's own
-        # ceiling rather than a hard-coded byte count.
-        my $behind = 0;
-        if ($transport) {
-            my $ceiling = $transport->high_water_mark // 65536;
-            $behind = $transport->buffered_amount > $ceiling / 2;
-        }
-
+        # Skip stale readings above half the high mark, or 32 KiB without a mark.
+        my $buffered = $transport ? $transport->buffered_amount : 0;
+        my $ceiling = $has_mark ? $transport->high_water_mark : undef;
+        my $behind = $buffered > ($ceiling // 65_536) / 2;
         if ($behind) {
             $skipped++;
         }
@@ -60,13 +50,12 @@ async sub app {
             await $send->({ type => 'sse.send', event => 'reading', data => $reading });
         }
 
-        # Log a summary roughly once a second so you can watch it conflate.
+        # Log every 50 readings, roughly once a second with a fast client.
         warn sprintf "[%s] sent=%d skipped=%d buffered=%d\n",
             ($behind ? 'CONFLATING' : 'healthy'),
-            $sent, $skipped,
-            ($transport ? $transport->buffered_amount : 0)
-            if $iter % 50 == 0;
+            $sent, $skipped, $buffered
+            if ($sent + $skipped) % 50 == 0;
     }
 }
 
-\&app;  # Return coderef when loaded via do
+\&app;

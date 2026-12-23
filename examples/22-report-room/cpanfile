@@ -1,0 +1,9 @@
+requires 'perl', '5.040';
+requires 'Future', '0.54';
+requires 'Future::AsyncAwait', '0.66';
+requires 'Future::IO', '0.23';
+requires 'Future::IO::Function', '0.002000';
+requires 'PAGI::Server';
+# Only the child process loads these.
+requires 'DBI';
+requires 'DBD::SQLite';
