@@ -37,6 +37,34 @@ echo "File contents here" | curl -X POST http://localhost:5000/ -d @-
 # => You sent: File contents here
 ```
 
+## Raw ASGI
+
+**PAGI advantage.** On a complete upload the loops do the same work. On a broken upload
+ASGI delivers an [HTTP disconnect event](https://asgi.readthedocs.io/en/latest/specs/www.html#disconnect-receive-event).
+The explicit return below discards the bytes collected so far. A `break`
+there would let the handler echo a partial body.
+
+```python
+body = bytearray()
+while True:
+    event = await receive()
+    if event["type"] == "http.disconnect":
+        return  # Discard the partial upload.
+    body.extend(event.get("body", b""))
+    if not event.get("more_body"):
+        break
+```
+
+With PAGI WWW 0.8 an abnormal disconnect fails the pending read. The
+Perl handler still checks the event type because middleware can complete
+a response before the upload finishes. Neither app limits the body size.
+
+[Python](app.py) · [Perl](app.pl) · [Setup and comparison](../README.md#raw-asgi)
+
+```sh
+python -m uvicorn --app-dir examples/03-request-body app:app --port 5000 --lifespan off
+```
+
 ## Spec References
 
 - HTTP request/response events – `PAGI::Spec::Www`

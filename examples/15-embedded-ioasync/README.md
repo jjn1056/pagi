@@ -53,6 +53,33 @@ stderr every 2 seconds — before the request, during it, and after — confirmi
 that the host-app timer and the HTTP server share the same event loop without
 interfering.
 
+## Raw ASGI
+
+**Server choice.** The host owns the loop in both examples. In Python the host starts
+its ticker alongside Uvicorn and awaits the server. In Perl it adds
+the server to its loop, binds the socket and starts the loop itself.
+
+```python
+async def main():
+    server = uvicorn.Server(uvicorn.Config(app, port=5015, lifespan="off"))
+    async with asyncio.TaskGroup() as group:
+        ticker = group.create_task(host())
+        try:
+            await server.serve()
+        finally:
+            ticker.cancel()
+```
+
+The separate `listen` step gives the Perl host a precise point at which
+the port is bound. Neither gateway protocol defines how to embed a
+server.
+
+[Python](server.py) · [Perl](server.pl) · [Setup and comparison](../README.md#raw-asgi)
+
+```sh
+python examples/15-embedded-ioasync/server.py
+```
+
 ## Spec References
 
 - Embedding pattern (D1) – `PAGI::EventLoops`

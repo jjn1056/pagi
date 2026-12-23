@@ -2,17 +2,28 @@
 
 A real-time job queue dashboard demonstrating PAGI's async capabilities with HTTP, SSE, and WebSocket protocols working together.
 
-The worker uses `Future::IO->sleep` for its polling interval and job
-delays. On shutdown it stops polling and waits for active jobs within the
-server’s shutdown deadline. Queued jobs live only in this process.
+Three workers wait on a shared `Future::Queue`. The app submits new job
+IDs together on the next loop turn so the POST response still says
+`pending`. A worker skips IDs cancelled or cleared before it gets to them.
+Shutdown wakes idle workers with `finish` and waits for active jobs within
+the server’s shutdown deadline. Queued jobs live only in this process.
 
 A WebSocket asks the server to send a ping every 25 seconds with
 `websocket.keepalive`. The browser handles the pong.
 
-The SSE handler waits for job updates and sends each one in order. Closing
-the progress view wakes that subscriber and leaves the job running. The
-WebSocket can receive a command while queue updates are going out, so it
-keeps pending sends until they finish, including any work in middleware.
+Each SSE viewer has a separate `Future::Queue` of updates. Closing the
+progress view finishes that queue and leaves the job running.
+
+Each dashboard has one WebSocket writer. While a send is pending, up to
+128 updates can wait for that browser. The next update replaces the backlog
+with a fresh `queue_state` snapshot. A faster browser still receives each
+update. Command replies go straight to the writer so a refresh can't drop
+an acknowledgement.
+
+The [WebSocket loop](lib/JobRunner/WebSocket.pm) uses `Future::Selector`
+to wait for input or an update. It owns the raw server read and cancels it
+on exit. For middleware that needs to finish work inside a read, see
+[example 18](../18-bidirectional-websocket/README.md#wrapped-receives).
 
 ## Running
 
@@ -25,7 +36,8 @@ PERL5LIB=examples/11-job-runner/lib pagi-server \
     --app examples/11-job-runner/app.pl --port 5001
 ```
 
-Then open http://localhost:5001 in your browser.
+Then open http://localhost:5001 in your browser. The Perl app loads the
+HTML, CSS and JavaScript once at startup. Restart it after editing those files.
 
 ## Features
 
@@ -120,4 +132,42 @@ curl -N http://localhost:5001/api/jobs/1/progress \
 
 # Get queue stats
 curl http://localhost:5001/api/stats
+```
+
+## Raw ASGI
+
+**Mixed.** Open the dashboard and start a countdown. Close the progress view and
+watch the same job finish on the WebSocket. Both apps keep the job in
+the worker. ASGI uses an HTTP reader to wake the idle progress stream.
+PAGI's `on_end` wakes the subscriber without a second input path.
+
+```python
+while True:
+    await asyncio.wait({gone, pending}, return_when=asyncio.FIRST_COMPLETED)
+    if gone.done():
+        return gone.result()
+    event, data = pending.result()
+    body = f"event: {event}\ndata: {json.dumps(data)}\n\n".encode()
+    more = event in ("status", "progress")
+    await send({"type": "http.response.body", "body": body, "more_body": more})
+    if not more:
+        return
+    pending = asyncio.create_task(queue.get())
+```
+
+The Python [worker](jobs.py) uses three tasks in a lifespan task group.
+Its `await self.pending.get()` corresponds to the [Perl worker](lib/JobRunner/Worker.pm)
+waiting on `await $queue->shift`. Both keep cancellation on the job record.
+Both dashboards use a single writer and replace queued updates with a
+snapshot on overflow. Python waits on a receive task and a queue reader.
+Perl keeps one receive pending and wakes the writer when an update arrives.
+ASGI leaves protocol pings to the server.
+
+Both versions use the same [browser client](public/js/app.js). Run one
+worker and open [the dashboard](http://127.0.0.1:5001/).
+
+[Python](app.py) · [Perl](app.pl) · [Setup and comparison](../README.md#raw-asgi)
+
+```sh
+python -m uvicorn --app-dir examples/11-job-runner app:app --port 5001 --lifespan on
 ```

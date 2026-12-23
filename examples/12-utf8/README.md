@@ -28,3 +28,25 @@ Visit http://localhost:5000/
 - The app reads the POST body only when the path and query supply no text.
 - Response bodies must be `encode_utf8()` before sending
 - `Content-Length` must be byte length, not character count
+
+## Raw ASGI
+
+**Same.** Both protocols give the app a decoded path, a byte query string and
+body bytes. Both handlers count the original text, escape it for HTML,
+then measure the encoded page for `Content-Length`.
+
+```python
+def field(raw):
+    return parse_qs(raw.decode(), keep_blank_values=True).get("text", [None])[0]
+```
+
+Open `/echo/%F0%9F%94%A5` or submit 🔥 through either form. Each should
+report one code point and four UTF-8 bytes. Python uses `parse_qs`,
+`escape` and `quote` from its standard library. Perl uses CPAN modules
+for the same three jobs.
+
+[Python](app.py) · [Perl](app.pl) · [Setup and comparison](../README.md#raw-asgi)
+
+```sh
+python -m uvicorn --app-dir examples/12-utf8 app:app --port 5000 --lifespan off
+```

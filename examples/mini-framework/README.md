@@ -48,7 +48,9 @@ exactly three responsibilities:
    the routes, matches method + path, fills in the captured params, and calls
    your handler. Handlers may be plain subs (return a string) or `async` subs
    (return a Future) — it `await`s the Future when there is one, which is what
-   makes `/slow/:secs` non-blocking.
+   makes `/slow/:secs` non-blocking. The route waits for its private timer
+   or `$conn->end_future`. Whichever finishes first cancels the other.
+   The framework awaits the handler itself through completion.
 
 3. **Response** (`_reply`). Turns a string into the two events PAGI wants:
    `http.response.start` then `http.response.body`.
@@ -80,6 +82,38 @@ Kept tiny to stay readable. A real framework would add:
 - A faster matcher than a linear scan once you have many routes.
 
 None of these are magic; each is another small layer over the same protocol.
+
+## Raw ASGI
+
+**PAGI advantage.** Both frameworks can route by method and path, pass named parameters and
+accept a string or an awaitable. The interesting design choice is what
+the framework hands to the slow route.
+
+```python
+@app.route("GET", "/slow/:secs")
+async def slow(scope, receive, secs):
+    # This route owns the raw input. It needs no request body.
+    seconds = int(secs)
+    try:
+        async with asyncio.timeout(seconds):
+            while (await receive())["type"] != "http.disconnect":
+                pass
+    except TimeoutError:
+        return f"Waited {seconds}s without blocking another request.\n"
+    return None
+```
+
+PAGI passes the connection through the scope. The Python route can use
+a timeout around `receive` because it owns the input and needs no body.
+Giving every route an independent disconnect watcher this way would
+risk consuming an upload. That's where PAGI gives a framework author
+more freedom.
+
+[Python](app.py) · [Perl](app.pl) · [Setup and comparison](../README.md#raw-asgi)
+
+```sh
+python -m uvicorn --app-dir examples/mini-framework app:app --port 5000 --lifespan off
+```
 
 ## See also
 

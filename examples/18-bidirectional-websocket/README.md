@@ -2,22 +2,14 @@
 
 A client message gets an uppercase echo. Type `bye` to stop the timer and send one local Close. A peer Close needs no application reply.
 
-The raw Future example uses one selector for input, the timer and scope end. Incoming traffic
-leaves the timer running. Ticks leave the receive running, even if middleware
-has taken a message off the wire and is still processing it. Each result
-is consumed once before that source is registered again.
+[app.pl](app.pl) keeps one receive and one timer in a `Future::Selector`.
+An echo leaves the timer running. A tick leaves the receive running.
+When both are ready, the loop handles input first. A normal message gets
+its echo and then the tick. A `bye` or peer Close ends the loop immediately.
 
-Each turn handles one event. If input and a tick are both ready, input
-goes first. The tick waits for the next turn, so `bye` or a peer Close
-can stop it. The loop checks the connection before starting new waits
-and when the selector wakes.
-
-On exit the loop releases its timer and end observer. The handler awaits
-any receive still in middleware. If output fails while a server read is
-waiting, the handler aborts a still-live scope to wake the read. If the
-client left during a send and the input audit also failed, the audit
-failure reaches the caller. For two independent failures the handler
-reports the read error and propagates the original error.
+The app reads directly from the server. On exit it can cancel the timer
+and any pending read. If middleware does work inside `$receive` that must
+finish, see [Wrapped receives](#wrapped-receives).
 
 Requires Perl 5.40 or newer and `Future::Selector`. See the local [cpanfile](cpanfile).
 
@@ -59,6 +51,50 @@ ws.onopen    = () => ws.send('hello');
 ```
 
 Send `bye` to end the session locally.
+
+## Raw ASGI
+
+**Same.** Both apps keep the pending read across ticks, give input
+priority and await each send. If a send fails, both cancel the outstanding
+server read and propagate the write failure.
+
+The Perl selector remembers the pending wait. The Python loop passes
+both tasks to `asyncio.wait` each time.
+
+```python
+ready, _ = await asyncio.wait({incoming, tick},
+                              return_when=asyncio.FIRST_COMPLETED)
+if incoming in ready:
+    frame = incoming.result()
+    if frame["type"] == "websocket.disconnect":
+        return
+    text = frame.get("text")
+    if text == "bye":
+        await send({"type": "websocket.close", "code": 1000})
+        return
+```
+
+[Python](app.py) · [Perl](app.pl) · [Setup and comparison](../README.md#raw-asgi)
+
+```sh
+python -m uvicorn --app-dir examples/18-bidirectional-websocket app:app --port 5018 --lifespan off
+```
+
+## Wrapped receives
+
+Suppose middleware has read `bye` and is writing an audit record before
+returning the message. A tick send fails. Cancelling the pending receive
+in either basic example can interrupt that write.
+
+[wrapped-receive.pl](wrapped-receive.pl) shows how to let the audit
+finish. Run it in place of `app.pl` with the same server command. The
+handler watches `end_future` so it can stop the timer even while middleware
+holds the message. If output fails while the scope is still live, it
+calls `abort` to wake a server read and awaits the entire receive.
+
+If the client left during a send and the audit also failed, the audit
+failure reaches the caller. For two independent errors the handler
+reports the read error and propagates the original error.
 
 ## Spec References
 
