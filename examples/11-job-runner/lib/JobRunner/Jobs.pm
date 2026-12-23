@@ -12,143 +12,73 @@ our @EXPORT_OK = qw(
     validate_job_params execute_job
 );
 
-# Job type definitions
 my %JOB_TYPES = (
     countdown => {
-        name        => 'countdown',
         description => 'Count down from N seconds',
-        params      => [
-            {
-                name    => 'seconds',
-                type    => 'integer',
-                default => 10,
-                min     => 1,
-                max     => 60,
-                description => 'Number of seconds to count down',
-            },
+        params => [
+            { name => 'seconds', type => 'integer', default => 10, min => 1, max => 60,
+              description => 'Number of seconds to count down' },
         ],
         execute => \&_execute_countdown,
     },
-
     prime => {
-        name        => 'prime',
         description => 'Find prime numbers up to N',
-        params      => [
-            {
-                name    => 'limit',
-                type    => 'integer',
-                default => 1000,
-                min     => 10,
-                max     => 100000,
-                description => 'Find primes up to this number',
-            },
+        params => [
+            { name => 'limit', type => 'integer', default => 1000, min => 10, max => 100000,
+              description => 'Find primes up to this number' },
         ],
         execute => \&_execute_prime,
     },
-
     fibonacci => {
-        name        => 'fibonacci',
         description => 'Calculate Fibonacci sequence',
-        params      => [
-            {
-                name    => 'count',
-                type    => 'integer',
-                default => 20,
-                min     => 5,
-                max     => 50,
-                description => 'Number of Fibonacci numbers to calculate',
-            },
+        params => [
+            { name => 'count', type => 'integer', default => 20, min => 5, max => 50,
+              description => 'Number of Fibonacci numbers to calculate' },
         ],
         execute => \&_execute_fibonacci,
     },
-
     echo => {
-        name        => 'echo',
         description => 'Echo a message after delay',
-        params      => [
-            {
-                name    => 'message',
-                type    => 'string',
-                default => 'Hello, World!',
-                max_length => 200,
-                description => 'Message to echo back',
-            },
-            {
-                name    => 'delay',
-                type    => 'integer',
-                default => 3,
-                min     => 1,
-                max     => 30,
-                description => 'Delay in seconds before echoing',
-            },
+        params => [
+            { name => 'message', type => 'string', default => 'Hello, World!', max_length => 200,
+              description => 'Message to echo back' },
+            { name => 'delay', type => 'integer', default => 3, min => 1, max => 30,
+              description => 'Delay in seconds before echoing' },
         ],
         execute => \&_execute_echo,
     },
 );
 
-#
-# Job Type Registry
-#
-
 sub get_job_types {
-    return [
-        map {
-            {
-                name        => $_->{name},
-                description => $_->{description},
-                params      => $_->{params},
-            }
-        }
-        values %JOB_TYPES
-    ];
+    my @types;
+    for my $name (keys %JOB_TYPES) {
+        my $type = $JOB_TYPES{$name};
+        push @types, { name => $name, description => $type->{description}, params => $type->{params} };
+    }
+    return \@types;
 }
 
 sub validate_job_params ($type_name, $params //= {}) {
     return (0, "Missing 'job_type' field") unless $type_name;
     return (0, 'Expected a params object') unless ref $params eq 'HASH';
-    my $job_type = $JOB_TYPES{$type_name};
+    my $type = $JOB_TYPES{$type_name} or return (0, "Unknown job type: $type_name");
 
-    unless ($job_type) {
-        return (0, "Unknown job type: $type_name");
-    }
-
-    # Validate each defined parameter
-    for my $param_def ($job_type->{params}->@*) {
-        my $name = $param_def->{name};
-        my $value = $params->{$name} // $param_def->{default};
-
-        # Check if value is present (after applying default)
-        unless (defined $value) {
-            return (0, "Missing required parameter: $name");
-        }
-
-        # Type validation
-        if ($param_def->{type} eq 'integer') {
-            unless ($value =~ /^\d+$/) {
-                return (0, "Parameter '$name' must be an integer");
-            }
+    for my $field ($type->{params}->@*) {
+        my $name = $field->{name};
+        my $value = $params->{$name} // $field->{default};
+        my $label = "Parameter '$name'";
+        if ($field->{type} eq 'integer') {
+            return (0, "$label must be an integer") unless $value =~ /^\d+$/;
             $value = int($value);
-
-            # Range validation
-            if (defined $param_def->{min} && $value < $param_def->{min}) {
-                return (0, "Parameter '$name' must be at least $param_def->{min}");
-            }
-            if (defined $param_def->{max} && $value > $param_def->{max}) {
-                return (0, "Parameter '$name' must be at most $param_def->{max}");
-            }
+            return (0, "$label must be at least $field->{min}") if $value < $field->{min};
+            return (0, "$label must be at most $field->{max}") if $value > $field->{max};
+        } else {
+            return (0, "$label cannot be empty") unless length $value;
+            return (0, "$label is too long (max $field->{max_length})")
+                if length($value) > $field->{max_length};
         }
-        elsif ($param_def->{type} eq 'string') {
-            unless (length $value) {
-                return (0, "Parameter '$name' cannot be empty");
-            }
-            if (defined $param_def->{max_length} && length($value) > $param_def->{max_length}) {
-                return (0, "Parameter '$name' is too long (max $param_def->{max_length})");
-            }
-        }
-        # Store validated/normalized value back
         $params->{$name} = $value;
     }
-
     return (1, undef, $params);
 }
 
