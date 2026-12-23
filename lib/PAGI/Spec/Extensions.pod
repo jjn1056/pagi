@@ -126,7 +126,8 @@ extension so other servers and applications can interoperate.
 
 B<Your own asynchronous events> such as timers, background jobs and
 messages from a queue require no server cooperation. A handler can
-await these Futures alongside C<$receive> with L<Future::Selector>.
+await these Futures alongside C<$receive> with L<Future::Selector>
+or L<Future::Ready>.
 Keep one outstanding operation per source. When a job finishes, the
 pending receive may already contain an event being processed by
 middleware. Keep it for the next selection.

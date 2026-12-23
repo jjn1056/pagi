@@ -411,7 +411,7 @@ reason to check between the writes that make up the order.
     Waiting on a private timer        Future->wait_any($timer, $conn->end_future)
     Waiting on a shared tick          Future->wait_any(also => $tick, $conn->end_future)
     Waiting on a private subscription  Use $conn->on_end to wake the reader
-    Waiting for input and a timer      Add $conn->end_future to the selector
+    Waiting for input and a timer      select_ready($input, $tick, $end)
 
 See F<examples/04-websocket-echo> for a receive loop and
 L</Broadcasting events> for a short wait.
@@ -525,7 +525,8 @@ server read on exit. For a receive that includes work that must finish,
 see F<examples/18-bidirectional-websocket/wrapped-receive.pl>.
 
 If other layers need to see ticks, F<examples/17-event-middleware> puts
-the selector in middleware and delivers typed events through C<$receive>.
+C<select_ready> from L<Future::Ready> in middleware and delivers typed
+events through C<$receive>.
 See L<PAGI::EventLoops/Keeping input across ticks>.
 
 C<on_disconnect> fires B<only> when something goes wrong -- the client drops, a
@@ -974,6 +975,29 @@ If the save succeeds, the caller still sees any read or write failure.
 If both operations fail, C<on_fail> logs the first error and C<await>
 propagates the save failure.
 
+If you use PAGI::Tools, L<PAGI::Utils/with_cleanup> can handle the
+two error paths for you. Put the loop in the first callback and return
+the save Future from the second, as in
+F<examples/19-shutdown-cleanup/with-cleanup.pl>.
+
+    use PAGI::Utils qw(with_cleanup);
+
+    await with_cleanup($scope->{'pagi.connection'}, async sub {
+        while (1) {
+            my $event = await $receive->();
+            last if $event->{type} eq 'websocket.disconnect';
+            next unless $event->{type} eq 'websocket.receive';
+            push @messages, $event->{text} // '';
+            await $send->({ type => 'websocket.send', text => "noted: " . scalar(@messages) });
+        }
+    }, sub { save_session($id, \@messages) });
+
+The helper waits for the save before propagating a failed send. If
+the client leaves and the save fails, the save error reaches the caller.
+If two independent operations fail, the helper preserves the first
+error and warns about the save. Cancelling the handler can still
+interrupt cleanup.
+
 Keep per-connection cleanup here, where the messages are. The server
 waits for handlers to return up to its shutdown deadline, then sends
 C<lifespan.shutdown>. Use that event for process-wide cleanup such as
@@ -1105,24 +1129,28 @@ F<Batch.pm> uses C<call_once> as in L</Running blocking work in a child process>
 The child opens SQLite and runs both inserts and the commit or rollback
 in one call. The database handle stays in the child.
 
-The worker keeps the transaction Future and creates a shared completion
-signal with C<< Future->wait_all($job->{work}) >>. This signal succeeds
-when the batch settles, even if the transaction failed. The original
-Future keeps the rows or the failure. Each viewer waits on the signal,
-its own end observer and an optional deadline.
+The worker keeps the transaction Future. Each viewer borrows it with
+L<Future::Ready> and gives the wait its own end observer and optional
+deadline.
 
-    my @deadline = $short ? (Future::IO->sleep(2)) : ();
-    await Future->wait_any(
-        also => $job->{finished},
-        $conn->end_future,
-        @deadline,
+    use Future::Ready qw(select_ready);
+    use Future::IO;
+
+    my @ready = await select_ready($job->{work},
+        owned   => [$conn->end_future],
+        timeout => $short ? Future::IO->sleep(2) : undef,
     );
     return unless $conn->is_connected;
 
-C<< also => >> protects the batch signal. The remaining waits can be
-cancelled when the viewer leaves or gets the result. Inspect the original
-Future to distinguish an unfinished job, a failure and a successful
-report with zero matches. Await sends separately.
+The wait cancels any pending private observer and timer. Check the
+connection itself because a cancelled observer also looks ready.
+An empty C<@ready> means the deadline expired. A batch that returned
+zero matches still appears in C<@ready>. Check C<< $job->{work}->is_failed >>
+before reading its rows with C<get>. Await sends separately.
+
+Only give C<owned> work you can safely cancel. Cancelling a private
+C<< $work->then(...) >> can also cancel the shared work it depends on.
+Borrow the original Future and format the result after the wait.
 
 Try the duplicate ticket with both viewers disconnected. The child
 rolls back and counts the remaining sales. The worker reaps the child,

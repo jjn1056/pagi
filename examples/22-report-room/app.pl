@@ -1,7 +1,8 @@
 use v5.40;
 use File::Basename qw(dirname);
 use File::Spec;
-use Future 0.51;
+use Future;
+use Future::Ready qw(select_ready);
 use Future::AsyncAwait;
 use Future::IO;
 use JSON::PP qw(encode_json);
@@ -15,21 +16,12 @@ my $page = do {
 };
 my ($current, $serial);
 
-# The worker owns the batch. It keeps the result for late arrivals.
-sub start_batch ($mode) {
-    my $job = Batch::start(++$serial, $mode);
-    # Wake viewers on either outcome. The batch keeps the rows or failure.
-    $job->{finished} = Future->wait_all($job->{work});
-    return $job;
-}
-
 sub watch ($job, $conn, $short) {
-    return Future->done if $job->{work}->is_ready;
-    my @deadline = $short ? (Future::IO->sleep(2)) : ();
-    my $wait = Future->wait_any(
-        also => $job->{finished},
-        $conn->end_future,
-        @deadline,
+    # A late viewer can read the stored result immediately.
+    return Future->done($job->{work}) if $job->{work}->is_ready;
+    my $wait = select_ready($job->{work},
+        owned   => [$conn->end_future],
+        timeout => $short ? Future::IO->sleep(2) : undef,
     );
     ++$job->{state}{waiting};
     $wait->on_ready(sub { --$job->{state}{waiting} });
@@ -46,10 +38,10 @@ async sub stream ($scope, $send) {
     if ($job && defined $id && $id == $job->{state}{id}) {
         await $send->({ type => 'sse.send', event => 'joined', data => "$id" });
         return unless $conn->is_connected;
-        await watch($job, $conn, $short);
+        my @ready = await watch($job, $conn, $short);
         return unless $conn->is_connected;
 
-        if (!$job->{work}->is_ready) {
+        if (!@ready) {
             ($event, $data) = ('withdrawn', 'Stopped waiting after 2 seconds.');
         } elsif ($job->{work}->is_failed) {
             ($event, $data) = ('failed', $job->{state}{status});
@@ -67,7 +59,7 @@ async sub lifespan ($receive, $send) {
 
     await $receive->();  # lifespan.shutdown
     # Batch already logs failures. Wait for the child to be reaped.
-    await $current->{finished} if $current;
+    await select_ready($current->{work}) if $current;
     return await $send->({ type => 'lifespan.shutdown.complete' });
 }
 
@@ -87,7 +79,7 @@ async sub ($scope, $receive, $send) {
         ($status, $type, $body) = (200, 'application/json', encode_json($state));
     } elsif ($method eq 'POST' && $path =~ m{\A/run/(sales|empty|fail)\z}) {
         my $busy = $current && !$current->{work}->is_ready;
-        $current = start_batch($1) unless $busy;
+        $current = Batch::start(++$serial, $1) unless $busy;
         ($status, $type, $body) = ($busy ? 409 : 202, 'application/json', encode_json($current->{state}));
     }
     await $send->({ type => 'http.response.start', status => $status,

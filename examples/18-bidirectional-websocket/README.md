@@ -11,7 +11,8 @@ The app reads directly from the server. On exit it can cancel the timer
 and any pending read. If middleware does work inside `$receive` that must
 finish, see [Wrapped receives](#wrapped-receives).
 
-Requires Perl 5.40 or newer and `Future::Selector`. See the local [cpanfile](cpanfile).
+The basic handler uses Perl 5.40 or newer and `Future::Selector`.
+The wrapped version uses `Future::Ready`. See the local [cpanfile](cpanfile).
 
 ## Quick Start
 
@@ -88,9 +89,17 @@ in either basic example can interrupt that write.
 
 [wrapped-receive.pl](wrapped-receive.pl) shows how to let the audit
 finish. Run it in place of `app.pl` with the same server command. The
-handler watches `end_future` so it can stop the timer even while middleware
-holds the message. If output fails while the scope is still live, it
-calls `abort` to wake a server read and awaits the entire receive.
+handler borrows the receive, the timer and one end observer for the session.
+
+```perl
+@ready = await select_ready($input, $tick, $end) unless @ready;
+last unless $conn->is_connected;
+```
+
+If the client leaves during an audit, the end observer wakes the loop.
+The handler stops the timer and awaits the receive, including the audit.
+If output fails while the scope is still live, it calls `abort` to wake
+a server read before awaiting the receive.
 
 If the client left during a send and the audit also failed, the audit
 failure reaches the caller. For two independent errors the handler

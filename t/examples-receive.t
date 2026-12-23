@@ -24,9 +24,11 @@ use ExampleConnection;
 }
 
 my %app;
+my $ready = eval { require Future::Ready; 1 };
 my $selectors = eval { require Future::Selector; 1 };
 for my $id (qw(14 17 18)) {
-    next if $id ne '14' && !$selectors;
+    next if $id eq '17' && !$ready;
+    next if $id eq '18' && !$selectors;
     my ($file) = glob "$FindBin::Bin/../examples/$id-*/app.pl";
     $app{$id} = eval "package Example$id; do \$file" or die "$id: $@ $!";
 }
@@ -64,7 +66,7 @@ sub tick_viewer {
 }
 
 for my $class (qw(TickHub EventHub)) {
-    next if $class eq 'EventHub' && !$selectors;
+    next if $class eq 'EventHub' && !$ready;
     subtest "$class counts idle ticks and lets readers resubscribe immediately" => sub {
         my $hub = $class->new;
         $hub->publish;
@@ -164,17 +166,6 @@ subtest '14 a failed timer stops the other timer and fails lifespan' => sub {
     }
 };
 
-unless ($selectors) {
-    note 'Examples 17 and 18 require Future::Selector';
-    done_testing;
-    exit;
-}
-
-my $wrapped = do {
-    package Example18Wrapped;
-    do "$FindBin::Bin/../examples/18-bidirectional-websocket/wrapped-receive.pl";
-} or die "18 wrapped receive: $@ $!";
-
 sub websocket {
     my ($handler, $receive, $send) = @_;
     @timers = @sent = ();
@@ -193,6 +184,52 @@ sub websocket {
 }
 sub request { +{type => 'http.request', body => "$_[0]\n", more => $_[1]} }
 sub message { +{type => 'websocket.receive', text => $_[0]} }
+
+sub check_websocket_loop {
+    my ($name, $handler) = @_;
+    subtest "18 $name simultaneous results preserve input and tick, with terminal input first" => sub {
+        local *Future::IO::sleep = sub { Future->done };
+        my @frames = map { message($_) } qw(one two bye);
+        my $call = websocket($handler, sub { Future->done(shift(@frames) // die 'extra read') });
+        ok $call->is_done;
+        is [map { $_->{text} // $_->{type} } @sent],
+            ['websocket.accept', 'you said: ONE', 'server tick #1', 'you said: TWO', 'server tick #2', 'websocket.close'];
+    };
+
+    subtest "18 $name one receive and a bounded number of callbacks across 1000 ticks" => sub {
+        local %Local::Input::registrations;
+        my ($reads, $input) = (0, Local::Input->new);
+        my $call = websocket($handler, sub { ++$reads; $input });
+        my $initial = $input->registrations;
+        ok $initial, 'registered on the original receive';
+        for (1..1000) {
+            last if $call->is_ready || $input->is_ready;
+            $timers[-1]->done;
+        }
+        is $reads, 1;
+        ok !$input->is_ready;
+        is scalar @sent, 1001;
+        is $input->registrations, $initial, 'no new on_ready per tick';
+        $input->done(message('bye')) unless $input->is_ready;
+        ok $call->is_done;
+        ok $timers[-1]->is_cancelled;
+    };
+}
+
+check_websocket_loop('bare', $app{18}) if $selectors;
+
+unless ($ready) {
+    note 'Skipping 17 and wrapped 18 without Future::Ready';
+    done_testing;
+    exit;
+}
+
+my $wrapped = do {
+    package Example18Wrapped;
+    do "$FindBin::Bin/../examples/18-bidirectional-websocket/wrapped-receive.pl";
+} or die "18 wrapped receive: $@ $!";
+
+check_websocket_loop('wrapped', $wrapped);
 
 subtest '18 retains bye in middleware while a tick is sent' => sub {
     my $audit = Future->new;
@@ -229,37 +266,6 @@ for my $disconnect (0, 1) {
         is scalar $call->failure, exact_ref($error) if $call->is_failed;
         is scalar @sent, 2, 'no subsequent send';
         ok !grep { !$_->is_ready } @timers;
-    };
-}
-
-for my $name (qw(bare wrapped)) {
-    my $handler = $name eq 'bare' ? $app{18} : $wrapped;
-    subtest "18 $name simultaneous results preserve input and tick, with terminal input first" => sub {
-        local *Future::IO::sleep = sub { Future->done };
-        my @frames = map { message($_) } qw(one two bye);
-        my $call = websocket($handler, sub { Future->done(shift(@frames) // die 'extra read') });
-        ok $call->is_done;
-        is [map { $_->{text} // $_->{type} } @sent],
-            ['websocket.accept', 'you said: ONE', 'server tick #1', 'you said: TWO', 'server tick #2', 'websocket.close'];
-    };
-
-    subtest "18 $name one receive and a bounded number of callbacks across 1000 ticks" => sub {
-        local %Local::Input::registrations;
-        my ($reads, $input) = (0, Local::Input->new);
-        my $call = websocket($handler, sub { ++$reads; $input });
-        my $initial = $input->registrations;
-        ok $initial, 'registered on the original receive';
-        for (1..1000) {
-            last if $call->is_ready || $input->is_ready;
-            $timers[-1]->done;
-        }
-        is $reads, 1;
-        ok !$input->is_ready;
-        is scalar @sent, 1001;
-        is $input->registrations, $initial, 'no new on_ready per tick';
-        $input->done(message('bye')) unless $input->is_ready;
-        ok $call->is_done;
-        ok $timers[-1]->is_cancelled;
     };
 }
 
@@ -446,7 +452,7 @@ subtest '17 queues simultaneous pairs and cancels an unused receive on exit' => 
     }
 };
 
-subtest '17 alternates real events and propagates the original input failure' => sub {
+subtest '17 keeps one receive across 1000 ticks and propagates its failure' => sub {
     @timers = ();
     local %Local::Input::registrations;
     my $idle = Local::Input->new;
@@ -454,10 +460,10 @@ subtest '17 alternates real events and propagates the original input failure' =>
     my ($run, $stop) = lifespan($app{17});
     my $call = $app{17}->({type => 'http', 'pagi.connection' => ExampleConnection->new}, sub { ++$reads; $idle },
         sub { push @events, $_[0]; Future->done });
-    my $registered = $idle->registrations;
-    $timers[-1]->done for 1..3;
+    $timers[-1]->done for 1..1000;
     is $reads, 1;
-    is $idle->registrations, $registered;
+    is $idle->registrations, 1, 'one callback on the pending read';
+    is scalar @events, 1001, 'one start and 1000 ticks';
     is [map { $_->{body} } @events[1..3]], [map { qq({"tick":$_}\n) } 1..3];
     my $error = bless {}, 'Local::Failure';
     $idle->fail($error);
@@ -467,7 +473,7 @@ subtest '17 alternates real events and propagates the original input failure' =>
     ok $run->is_done;
 };
 
-subtest '17 retiring one selector leaves the shared tick for the other request' => sub {
+subtest '17 ending one request leaves the shared tick for the other request' => sub {
     @timers = ();
     my ($run, $stop) = lifespan($app{17});
     my ($a, $b) = (Future->new, Future->new);

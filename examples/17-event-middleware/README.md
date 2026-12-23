@@ -16,16 +16,19 @@ shows a direct subscription.
 ## How it fits together
 
 `with_ticks` starts a ticker at lifespan startup and stops it on shutdown.
-Each request uses one selector to watch a protocol receive and the shared
-tick. When a tick wins, the selector keeps the same pending receive.
-Starting a fresh race against that receive on every tick would either
-cancel it or add a callback to it on each pass.
+Each request keeps one receive and one shared tick. Both are borrowed.
 
-Why use `Future->wait_any(also => $hub->next_tick)` with just one
-Future? It gives the request a private wait it can cancel on exit.
-The worker still delivers the tick to the other readers. The same
-pattern lets a caller cancel a single read while the middleware keeps
-the pending selection for the next call.
+```perl
+unless (@ready) {
+    $input //= $receive->();
+    $tick //= $hub->next_tick;
+    @ready = await select_ready($input, $tick);
+}
+```
+
+When a tick arrives, the same pending receive stays in place. A thousand
+ticks can pass with just one callback on that receive. If a reader
+cancels its wait, the next call can pick up either result.
 
 Place this wrapper directly over the server receive. It cancels its
 unused server read on exit. If another layer has already accepted input
@@ -40,7 +43,7 @@ per call and saves the other for the next call. It replaces only consumed
 waits, propagates failures and releases outstanding waits when the inner
 application finishes.
 
-Requires Perl 5.40 or newer and `Future::Selector`. See the local [cpanfile](cpanfile).
+Requires Perl 5.40 or newer and `Future::Ready`. See the local [cpanfile](cpanfile).
 
 ## Routes
 
@@ -81,8 +84,8 @@ Use a shared external source if the same tick must reach multiple workers.
 **Same.** Both wrappers must remember the pending receive when a tick wins.
 They must also save a simultaneous tick when they deliver input first.
 The Python wrapper uses the set returned by `asyncio.wait`. The Perl
-wrapper uses a batch from `Future::Selector`. Readers share the wait for a
-tick. Each gets its own event so middleware can add a field without
+wrapper gets the ready Futures in input order from `select_ready`.
+Readers share the wait for a tick. Each gets its own event so middleware can add a field without
 changing another request's tick.
 
 ```python

@@ -37,6 +37,26 @@ and then propagates the send failure. If the store also fails, the app
 logs the first error and propagates the save failure. The shutdown
 count includes only successful saves.
 
+## With PAGI::Tools
+
+The optional [with-cleanup.pl](with-cleanup.pl) uses the same protocol
+events. It hands the message loop and the save to `with_cleanup` from
+`PAGI::Utils`. With a version of PAGI::Tools that exports the helper, run
+
+```sh
+pagi-server --app examples/19-shutdown-cleanup/with-cleanup.pl --port 5000
+```
+
+To try a local Tools checkout, add `-I ../PAGI-Tools-rebuild/lib`
+before `--app`.
+
+Both versions await the save even if the last acknowledgement fails.
+If the client left and the save fails, the caller sees the save error.
+The difference shows up when two independent operations fail. If receive
+middleware loses an audit write and the save also fails, `with_cleanup`
+propagates the audit error and warns about the save. The raw example
+propagates the save error and logs the audit error.
+
 ## Raw ASGI
 
 **Mixed.** PAGI lets the app distinguish `server_shutdown` from a peer that supplied

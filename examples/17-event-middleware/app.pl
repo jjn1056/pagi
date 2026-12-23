@@ -1,8 +1,8 @@
 use v5.40;
-use Future 0.51;
+use Future;
 use Future::AsyncAwait;
 use Future::IO;
-use Future::Selector;
+use Future::Ready qw(select_ready);
 
 # Deliver typed ticks through $receive so layers inside this middleware
 # can handle them like protocol events. Example 14 subscribes in the app.
@@ -51,40 +51,29 @@ sub with_ticks ($inner) {
             warn "Tick stream interrupted: $reason\n";
         });
 
-        my $selector = Future::Selector->new;
-        my ($input, $tick, $batch, %ready);
-
-        # This example assumes a single reader with one call in flight.
-        # Drain a whole batch before selecting again.
+        my ($input, $tick, @ready);
         my $wrapped_receive = async sub {
-            unless (%ready) {
-                $selector->add(data => 'input', f => $input = $receive->()) unless $input;
-                # Give cleanup a private wait it can cancel without stopping the tick.
-                unless ($tick) {
-                    $tick = Future->wait_any(also => $hub->next_tick);
-                    $selector->add(data => 'tick', f => $tick);
-                }
-                # If the reader cancels, keep the selection for its next call.
-                $batch //= $selector->select;
-                %ready = await Future->wait_any(also => $batch);
-                undef $batch;
+            # A cancelled wait leaves both inputs for the next call.
+            # If both are ready, deliver input first and save the tick.
+            unless (@ready) {
+                $input //= $receive->();
+                $tick //= $hub->next_tick;
+                @ready = await select_ready($input, $tick);
             }
-            if (my $event = delete $ready{input}) {
-                undef $input;
-                return $event->get;
+            my $event = shift @ready;
+            if ($event == $tick) {
+                undef $tick;
+                return { type => 'tick', count => $event->get };
             }
-            my $update = delete $ready{tick};
-            undef $tick;
-            return { type => 'tick', count => $update->get };
+            undef $input;
+            return $event->get;
         };
         my $app = Future->call($inner, $scope, $wrapped_receive, $send);
         # This outermost layer reads directly from the server. Only that
         # contract lets it discard an unused receive. If another layer
         # wraps receive, wait for it to finish (example 18).
         $app->on_ready(sub {
-            for my $wait ($input, $tick, $batch) {
-                $wait->cancel if $wait && !$wait->is_ready;
-            }
+            $input->cancel if $input && !$input->is_ready;
         });
         return await $app;
     };

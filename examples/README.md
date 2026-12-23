@@ -36,8 +36,9 @@ pagi-server --app examples/05-sse-broadcaster/app.pl --port 5000
 The examples and `PAGI::Cookbook` use Perl 5.40 for signatures and
 `try`/`catch`. PAGI itself still runs on Perl 5.24. For examples that
 run on older Perls, see [PAGI::Tutorial](../lib/PAGI/Tutorial.pod).
-Examples 14 and 22 use `also =>`, available since Future 0.51.
-Examples 11, 17 and 18 use `Future::Selector`.
+Example 14 uses `also =>`, available since Future 0.51.
+Examples 11 and 18 use `Future::Selector`. Examples 17, 22 and the
+wrapped receive in 18 use [Future::Ready](https://metacpan.org/pod/Future::Ready).
 
 ### Reading the disconnect examples
 
@@ -99,7 +100,7 @@ How you poke an example depends on its protocol:
 12. [14-periodic-events](14-periodic-events/README.md) - release one viewer’s wait while the worker keeps both timers running
 13. [17-event-middleware](17-event-middleware/README.md) - combine protocol events and ticks in middleware and deliver both through `$receive`
 14. [18-bidirectional-websocket](18-bidirectional-websocket/README.md) - keep a receive across ticks and let one loop handle echo and Close
-15. [19-shutdown-cleanup](19-shutdown-cleanup/README.md) - save the WebSocket session even if an acknowledgement fails, then count successful saves at shutdown
+15. [19-shutdown-cleanup](19-shutdown-cleanup/README.md) - save the WebSocket session even if an acknowledgement fails. Compare the [optional Tools version](19-shutdown-cleanup/with-cleanup.pl).
 16. [20-streaming-echo](20-streaming-echo/README.md) - echo numbers and a running total during an HTTP upload
 17. [21-sse-endings](21-sse-endings/README.md) - interrupt a long timer, set a deadline and distinguish source failures from send failures
 18. [22-report-room](22-report-room/README.md) - watch a SQLite batch from two independent SSE requests and rejoin after commit or rollback
@@ -158,10 +159,11 @@ to an upload or to middleware.
 
 [asyncio.wait](https://docs.python.org/3/library/asyncio-task.html#asyncio.wait)
 leaves pending inputs running. Perl's [Future->wait_any](https://metacpan.org/pod/Future#CONVERGENT-FUTURES)
-cancels them by default. In examples 14, 17 and 22, `also =>` lets one
-viewer stop waiting while others still share the tick or batch. A
-pending shared Future can keep callback records until it
-finishes, which matters for feeds that can stay quiet indefinitely.
+cancels them by default. Example 14 protects the shared tick with
+`also =>`. For a source that may stay pending through many waits,
+`select_ready` shares one callback across viewers. It returns the ready
+Futures in input order. Examples 17, 18 and 22 use that list to decide
+which results to handle.
 
 ### What a disconnect means
 
@@ -178,9 +180,9 @@ you how much data the browser received.
 
 ## More examples
 
-Examples that use the convenience helpers (routers, middleware, ready-made
-apps, request/response sugar) live with the toolkit, in the `PAGI-Tools`
-distribution. The protocol examples here need none of that.
+Each raw application runs without PAGI::Tools. Example 19 also ships
+an optional version using its cleanup helper. More examples using routers,
+middleware and request and response classes live in the `PAGI-Tools` distribution.
 
 Each example has its own `README.md` explaining how to run it and which spec
 sections to review. For an annotated tour of these examples with the key code

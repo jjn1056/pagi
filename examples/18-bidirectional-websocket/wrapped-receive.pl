@@ -1,8 +1,7 @@
 use v5.40;
-use Future;
 use Future::AsyncAwait;
 use Future::IO;
-use Future::Selector;
+use Future::Ready qw(select_ready);
 
 async sub app ($scope, $receive, $send) {
     die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'websocket';
@@ -15,36 +14,26 @@ async sub app ($scope, $receive, $send) {
     my $end = $conn->end_future;
     my ($input, $tick);
     my $loop = (async sub {
-        my $selector = Future::Selector->new;
-        $selector->add(data => 'end', f => $end);
-        my %ready;
+        my @ready;
         my $n = 0;
-
         while ($conn->is_connected) {
-            unless ($input) {
-                $input = $receive->();
-                # Let the loop or cleanup collect the receive's result exactly once.
-                my $signal = $input->new;
-                $input->on_ready(sub { $signal->done });
-                $selector->add(data => 'input', f => $signal);
-            }
-            $selector->add(data => 'tick', f => $tick = Future::IO->sleep(1)) unless $tick;
-
-            # Handle one event per turn, input first when both are ready.
-            %ready = await $selector->select unless %ready;
+            $input //= $receive->();
+            $tick //= Future::IO->sleep(1);
+            # Keep the entire batch. An echo can suspend before we send the tick.
+            @ready = await select_ready($input, $tick, $end) unless @ready;
             last unless $conn->is_connected;
-
-            if (delete $ready{input}) {
-                my $received = $input;
+            my $event = shift @ready;
+            if ($event == $input) {
                 undef $input;
-                my $frame = $received->get;
+                my $frame = $event->get;
                 return if $frame->{type} eq 'websocket.disconnect';
                 if (defined $frame->{text}) {
                     return 1 if $frame->{text} eq 'bye';
                     await $send->({ type => 'websocket.send', text => "you said: \U$frame->{text}" });
                 }
             }
-            elsif (delete $ready{tick}) {
+            elsif ($event == $tick) {
+                $tick->get;
                 undef $tick;
                 ++$n;
                 await $send->({ type => 'websocket.send', text => "server tick #$n" });

@@ -6,6 +6,7 @@ use Future::IO;
 use JSON::PP qw(decode_json);
 
 plan skip_all => 'examples use Perl 5.40' if $] < 5.040;
+plan skip_all => 'report room needs Future::Ready' unless eval { require Future::Ready; 1 };
 
 use FindBin;
 use lib "$FindBin::Bin/lib";
@@ -78,6 +79,23 @@ subtest 'a cancelled viewer releases its own deadline and observer' => sub {
     is request('GET', '/state', 200)->{waiting}, 0;
     ok !$ledger->is_ready;
     like warnings { $ledger->done({rows => []}) }, [qr/committed/];
+};
+
+subtest 'a report finishing during deadline cleanup stays available to a later viewer' => sub {
+    my $id = request('POST', '/run/empty', 202)->{id};
+    my $observe = ExampleConnection->can('end_future');
+    local *ExampleConnection::end_future = sub {
+        my $end = $observe->(@_);
+        $end->on_cancel(sub { $ledger->done({rows => []}) });
+        return $end;
+    };
+    my ($call, $conn, $sent) = viewer("/watch/$id/short");
+    like warnings { $timer->done }, [qr/committed/];
+    ok $call->is_done;
+    is $sent->[-2]{event}, 'withdrawn', 'the deadline won before cleanup';
+    my ($late, undef, $again) = viewer("/watch/$id");
+    is $again->[-2]{event}, 'result';
+    is decode_json($again->[-2]{data}), [];
 };
 
 subtest 'a failure reaches a waiting viewer as a report event' => sub {
