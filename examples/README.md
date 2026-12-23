@@ -56,8 +56,8 @@ timer promptly using raw Futures.
 [14](14-periodic-events/README.md) gives each viewer a separate wait
 on a shared worker. [20](20-streaming-echo/README.md) sends a running
 total while the upload is still arriving. [18](18-bidirectional-websocket/README.md)
-keeps a WebSocket read open across ticks. Its [second handler](18-bidirectional-websocket/README.md#wrapped-receives)
-shows how to finish work inside receive middleware when the peer leaves.
+keeps a WebSocket read open across ticks. Its [wrapped receive examples](18-bidirectional-websocket/README.md#wrapped-receives)
+show how to finish work inside receive middleware when the peer leaves.
 
 Examples assume you understand the core specification -- see L<PAGI::Tutorial>
 and L<PAGI::Spec>.

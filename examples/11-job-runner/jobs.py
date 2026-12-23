@@ -96,7 +96,8 @@ class Runner:
                     is_running=not self.stopping)
 
     def snapshot(self):
-        return dict(type="queue_state", jobs=list(self.jobs.values()), stats=self.stats(),
+        jobs = [job.copy() for job in self.jobs.values()]
+        return dict(type="queue_state", jobs=jobs, stats=self.stats(),
                     worker=self.worker_stats(), job_types=TYPES)
 
     def broadcast(self, event, data):

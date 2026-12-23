@@ -1,15 +1,20 @@
 """Exercise the ASGI examples at the message boundary, without a server."""
 import asyncio
 import itertools
+import json
 import runpy
+import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 
-def example(number):
-    return runpy.run_path(str(next(Path(__file__).parent.glob(f"{number}-*/app.py"))))
+def example(number, filename="app.py"):
+    path = next(Path(__file__).parent.glob(f"{number}-*/{filename}"))
+    # Match uvicorn --app-dir for examples with local modules.
+    with patch.object(sys, "path", [str(path.parent), *sys.path]), patch.dict(sys.modules):
+        return runpy.run_path(str(path))
 
 
 class Comparisons(unittest.IsolatedAsyncioTestCase):
@@ -99,6 +104,54 @@ class Comparisons(unittest.IsolatedAsyncioTestCase):
                 await task
                 sample.assert_awaited_once_with(0.02)
 
+    async def test_dashboard_snapshot_supersedes_older_progress(self):
+        module = example("11")
+        runner = module["Runner"]()
+        job = runner.create(dict(job_type="echo"))
+        incoming = asyncio.Queue()
+        incoming.put_nowait(dict(type="websocket.connect"))
+        sent = []
+
+        def progress(percent):
+            job["progress"] = dict(percent=percent, message="working")
+            runner.notify(job, "progress", job["progress"])
+
+        async def send(event):
+            if event["type"] != "websocket.send":
+                return
+            data = json.loads(event["text"])
+            if data["type"] == "queue_state":
+                sent.append(("snapshot", data["jobs"][0]["progress"]["percent"]))
+                if len(sent) == 1:
+                    # One update goes to the waiting reader and one stays queued.
+                    progress(10)
+                    progress(20)
+                    incoming.put_nowait(dict(type="websocket.receive", text='{"type":"get_state"}'))
+                else:
+                    progress(30)  # Arrives while the refresh is being sent.
+            elif data["type"] == "job_progress":
+                percent = data["data"]["percent"]
+                sent.append(("progress", percent))
+                if percent == 30:
+                    incoming.put_nowait(dict(type="websocket.disconnect"))
+
+        async with asyncio.timeout(2):
+            await module["dashboard"](runner, incoming.get, send)
+        self.assertEqual(sent, [("snapshot", 0), ("snapshot", 20), ("progress", 30)])
+
+    async def test_dashboard_backlog_snapshot_keeps_its_original_progress(self):
+        runner = example("11")["Runner"]()
+        job = runner.create(dict(job_type="echo"))
+        updates = asyncio.Queue(maxsize=1)
+        runner.dashboards.add(updates)
+        for percent in (10, 20):
+            job["progress"] = dict(percent=percent, message="working")
+            runner.notify(job, "progress", job["progress"])
+        job["progress"] = dict(percent=30, message="later")
+        snapshot = updates.get_nowait()
+        self.assertEqual(snapshot["type"], "queue_state")
+        self.assertEqual(snapshot["jobs"][0]["progress"]["percent"], 20)
+
     async def test_two_tick_viewers(self):
         module = example("14")
         hub = module["Hub"]()
@@ -133,6 +186,23 @@ class Comparisons(unittest.IsolatedAsyncioTestCase):
             await middleware(scope, receive, AsyncMock())
         self.assertEqual(events, [dict(type="http.request", body=b"hello"),
                                   dict(type="tick", count=1)])
+
+    async def test_tick_annotations_are_private_to_each_reader(self):
+        tick = asyncio.get_running_loop().create_future()
+        tick.set_result(dict(type="tick", count=1))
+        delivered = []
+
+        async def inner(scope, receive, send):
+            event = await receive()
+            event["reader"] = scope["reader"]
+            delivered.append(event)
+
+        middleware = example("17")["with_ticks"](inner)
+        async with asyncio.timeout(2):
+            for reader in ("A", "B"):
+                scope = dict(type="http", state={"hub": {"tick": tick}}, reader=reader)
+                await middleware(scope, asyncio.Queue().get, AsyncMock())
+        self.assertEqual([event["reader"] for event in delivered], ["A", "B"])
 
     async def test_tick_keeps_websocket_input(self):
         incoming = asyncio.Queue()
@@ -177,26 +247,126 @@ class Comparisons(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[-1]["code"], 1000)
 
     async def test_failed_websocket_tick_releases_the_server_read(self):
-        read = asyncio.get_running_loop().create_future()
-        sent = []
+        for filename in ("app.py", "wrapped_receive.py"):
+            with self.subTest(filename=filename):
+                read = asyncio.get_running_loop().create_future()
+                sent = []
 
-        async def receive():
-            if not sent:
-                return dict(type="websocket.connect")
-            return await read
+                async def receive():
+                    if not sent:
+                        return dict(type="websocket.connect")
+                    return await read
 
-        async def send(event):
-            sent.append(event["type"])
-            if event["type"] == "websocket.send":
-                self.assertFalse(read.done())
-                raise OSError("write failed")
+                async def send(event):
+                    sent.append(event["type"])
+                    if event["type"] == "websocket.send":
+                        self.assertFalse(read.done())
+                        raise OSError("write failed")
 
-        with patch("asyncio.sleep", AsyncMock(return_value=None)):
+                with patch("asyncio.sleep", AsyncMock(return_value=None)):
+                    async with asyncio.timeout(2):
+                        with self.assertRaisesRegex(OSError, "write failed"):
+                            await example("18", filename)["app"](dict(type="websocket"), receive, send)
+                self.assertEqual(sent, ["websocket.accept", "websocket.send"])
+                self.assertTrue(read.cancelled())
+
+    async def test_websocket_audits_messages_before_echo_and_close(self):
+        module = example("18", "wrapped_receive.py")
+        events = []
+        receive = AsyncMock(side_effect=[
+            dict(type="websocket.connect"),
+            dict(type="websocket.receive", text="hi"),
+            dict(type="websocket.receive", text="bye"),
+        ])
+
+        async def record(frame):
+            events.append(frame["text"])
+
+        async def send(frame):
+            events.append(frame.get("text", frame["type"]))
+
+        app = module["with_audit"](module["echo"], record)
+        async with asyncio.timeout(2):
+            await app(dict(type="websocket"), receive, send)
+        self.assertEqual(events, ["websocket.accept", "hi", "you said: HI", "bye", "websocket.close"])
+
+    async def test_websocket_write_failure_waits_for_an_accepted_audit(self):
+        module = example("18", "wrapped_receive.py")
+        for write_error, audit_error in [(OSError("closed"), None),
+                                         (OSError("closed"), ValueError("audit failed")),
+                                         (RuntimeError("output failed"), ValueError("audit failed"))]:
+            with self.subTest(write=write_error, audit=audit_error):
+                frames = asyncio.Queue()
+                frames.put_nowait(dict(type="websocket.connect"))
+                frames.put_nowait(dict(type="websocket.receive", text="bye"))
+                started, retired = asyncio.Event(), asyncio.Event()
+                saved = asyncio.get_running_loop().create_future()
+
+                async def record(frame):
+                    self.assertEqual(frame["text"], "bye")
+                    started.set()
+                    await saved
+
+                async def send(message):
+                    if message["type"] == "websocket.send":
+                        raise write_error
+
+                async def echo(*args):
+                    try:
+                        await module["echo"](*args)
+                    finally:
+                        retired.set()
+
+                audited = module["with_audit"](echo, record)
+                async with asyncio.timeout(2):
+                    with patch("asyncio.sleep", lambda _: started.wait()):
+                        task = asyncio.create_task(audited(dict(type="websocket"), frames.get, send))
+                        await retired.wait()
+                        self.assertFalse(saved.done())
+                        self.assertFalse(task.done())
+                        if audit_error:
+                            saved.set_exception(audit_error)
+                        else:
+                            saved.set_result(None)
+                        independent = not isinstance(write_error, OSError)
+                        expected = write_error if independent else audit_error or write_error
+                        logs = self.assertLogs(level="ERROR") if independent else self.assertNoLogs()
+                        with logs as captured, self.assertRaises(type(expected)) as raised:
+                            await task
+                        self.assertIs(raised.exception, expected)
+                        if independent:
+                            self.assertIs(captured.records[0].exc_info[1], audit_error)
+
+    async def test_audit_failure_during_a_pending_tick_write(self):
+        module = example("18", "wrapped_receive.py")
+        writing, failed = asyncio.Event(), asyncio.Event()
+        receive = AsyncMock(side_effect=[dict(type="websocket.connect"),
+                                         dict(type="websocket.receive", text="hi")])
+
+        async def record(frame):
+            await writing.wait()
+            raise ValueError("audit failed")
+
+        async def send(frame):
+            if frame["type"] == "websocket.send":
+                writing.set()
+                await failed.wait()
+                raise OSError("closed")
+
+        async def echo(scope, read, send):
+            async def observed():
+                try:
+                    return await read()
+                except ValueError:
+                    failed.set()
+                    raise
+            await module["echo"](scope, observed, send)
+
+        app = module["with_audit"](echo, record)
+        with patch("asyncio.sleep", AsyncMock(return_value=None)), self.assertNoLogs():
             async with asyncio.timeout(2):
-                with self.assertRaisesRegex(OSError, "write failed"):
-                    await example("18")["app"](dict(type="websocket"), receive, send)
-        self.assertEqual(sent, ["websocket.accept", "websocket.send"])
-        self.assertTrue(read.cancelled())
+                with self.assertRaisesRegex(ValueError, "audit failed"):
+                    await app(dict(type="websocket"), receive, send)
 
     async def test_save_on_failed_acknowledgement(self):
         stats = dict(ids=itertools.count(1), saved=0)

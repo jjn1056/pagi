@@ -141,6 +141,11 @@ watch the same job finish on the WebSocket. Both apps keep the job in
 the worker. ASGI uses an HTTP reader to wake the idle progress stream.
 PAGI's `on_end` wakes the subscriber without a second input path.
 
+The progress view shows current status and the final result. Python
+subscribes before sending the initial status. Perl subscribes afterwards,
+so a slow initial send can skip intermediate progress. If the job finishes
+during that send, Perl sends the final result as soon as the send completes.
+
 ```python
 while True:
     await asyncio.wait({gone, pending}, return_when=asyncio.FIRST_COMPLETED)
@@ -159,7 +164,9 @@ The Python [worker](jobs.py) uses three tasks in a lifespan task group.
 Its `await self.pending.get()` corresponds to the [Perl worker](lib/JobRunner/Worker.pm)
 waiting on `await $queue->shift`. Both keep cancellation on the job record.
 Both dashboards use a single writer and replace queued updates with a
-snapshot on overflow. Python waits on a receive task and a queue reader.
+snapshot on overflow. A requested snapshot also supersedes older updates.
+Progress that arrives while the snapshot is being sent follows it.
+Python waits on a receive task and a queue reader.
 Perl keeps one receive pending and wakes the writer when an update arrives.
 ASGI leaves protocol pings to the server.
 

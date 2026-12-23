@@ -81,6 +81,12 @@ async def dashboard(runner, receive, send):
                     response = command(runner, message)
                 except (ValueError, TypeError) as error:
                     response = dict(type="error", message=str(error))
+                if response["type"] == "queue_state":
+                    # The snapshot includes queued updates and any one already read.
+                    while not updates.empty():
+                        updates.get_nowait()
+                    if update.done():
+                        update = asyncio.create_task(updates.get())
                 await write(response)
                 incoming = asyncio.create_task(receive())
             if update in ready:

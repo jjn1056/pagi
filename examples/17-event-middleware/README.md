@@ -81,7 +81,9 @@ Use a shared external source if the same tick must reach multiple workers.
 **Same.** Both wrappers must remember the pending receive when a tick wins.
 They must also save a simultaneous tick when they deliver input first.
 The Python wrapper uses the set returned by `asyncio.wait`. The Perl
-wrapper uses a batch from `Future::Selector`.
+wrapper uses a batch from `Future::Selector`. Readers share the wait for a
+tick. Each gets its own event so middleware can add a field without
+changing another request's tick.
 
 ```python
 async def next_event():

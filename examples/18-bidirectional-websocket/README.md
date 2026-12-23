@@ -96,6 +96,25 @@ If the client left during a send and the audit also failed, the audit
 failure reaches the caller. For two independent errors the handler
 reports the read error and propagates the original error.
 
+[wrapped_receive.py](wrapped_receive.py) puts that responsibility in
+the middleware. Run it with the same WebSocket client.
+
+```sh
+python -m uvicorn --app-dir examples/18-bidirectional-websocket wrapped_receive:app --port 5018 --lifespan off
+```
+
+The echo loop can still cancel an idle server read. Once a message
+arrives, the middleware starts the audit in its own task. Cancelling
+`asyncio.wait` leaves that task running. The middleware
+keeps the task and awaits it before returning, even on a failed write.
+This example treats an `OSError` from the echo loop as a closed socket,
+so an audit failure takes precedence. For two independent errors the
+middleware logs the audit failure and propagates the original error.
+
+ASGI has no separate end notification. While the audit holds a message,
+the echo loop can discover a disconnect on a failed tick or the next read.
+Each wrapper that starts required work must arrange to finish it.
+
 ## Spec References
 
 - WebSocket scope and events – `PAGI::Spec::Www`

@@ -48,7 +48,7 @@ def with_ticks(inner):
             ready.remove(tick)
             event = tick.result()
             tick = None
-            return event
+            return event.copy()  # A reader may annotate its own tick.
 
         try:
             await inner(scope, next_event, send)
