@@ -2,5 +2,7 @@ requires 'perl', '5.040';
 requires 'Future';
 requires 'Future::AsyncAwait';
 requires 'Future::IO';
+requires 'Future::Queue', '0.52';
+requires 'Future::Selector', '0.05';
 requires 'JSON::MaybeXS';
 requires 'PAGI::Server';

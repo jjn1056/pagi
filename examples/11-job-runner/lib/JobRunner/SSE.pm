@@ -4,6 +4,7 @@ use v5.40;
 
 use Future::AsyncAwait;
 use Future;
+use Future::Queue 0.52;
 use JSON::MaybeXS;
 
 use JobRunner::Queue qw(
@@ -53,37 +54,30 @@ async sub _refuse ($send, $status, $message) {
     await $send->({ type => 'http.response.body', body => $message });
 }
 
-async sub _follow ($conn, $send, $job_id) {
+sub _follow ($conn, $send, $job_id) {
     my $id = ++$serial;
     # A job emits a finite run of progress updates and one final event.
     # Only this handler sends. A disconnect wakes an idle reader.
-    my @updates;
-    my $ready = Future->new;
-    my $wake = sub { $ready->done unless $ready->is_ready };
-    my $registration = $conn->on_end($wake);
+    my $updates = Future::Queue->new;
+    my $registration = $conn->on_end(sub { $updates->finish });
     add_job_subscriber($job_id, $id, sub ($event, $data) {
-        push @updates, [$event, $data];
-        $wake->();
+        $updates->push([$event, $data]) if $conn->is_connected;
     });
 
-    my $error;
-    try {
-        while ($conn->is_connected) {
-            unless (@updates) {
-                await $ready;
-                $ready = Future->new;
-                next;
-            }
-            my ($event, $data) = @{ shift @updates };
-            await $send->({ type => 'sse.send', event => $event, data => $JSON->encode($data) });
-            last unless $event eq 'progress';
-        }
-    } catch ($e) {
-        $error = $e;
+    # Removing the viewer must also work when the caller cancels the handler.
+    return _send_updates($conn, $send, $updates)->on_ready(sub {
+        remove_job_subscriber($job_id, $id);
+        $registration->remove;
+    });
+}
+
+async sub _send_updates ($conn, $send, $updates) {
+    while ($conn->is_connected) {
+        my $update = await $updates->shift or last;
+        my ($event, $data) = @$update;
+        await $send->({ type => 'sse.send', event => $event, data => $JSON->encode($data) });
+        last unless $event eq 'progress';
     }
-    remove_job_subscriber($job_id, $id);
-    $registration->remove;
-    die $error if defined $error;
 }
 
 async sub _send_job_status ($send, $job) {

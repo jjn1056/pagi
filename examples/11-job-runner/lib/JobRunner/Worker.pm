@@ -5,95 +5,74 @@ use v5.40;
 use Exporter 'import';
 use Future;
 use Future::AsyncAwait;
-use Future::IO;
 
 use JobRunner::Queue qw(
-    get_job pop_next_job update_progress
-    complete_job fail_job
-    broadcast_queue_event
+    get_job open_queue close_queue start_job update_progress
+    complete_job fail_job broadcast_queue_event
 );
 use JobRunner::Jobs qw(execute_job);
 
-our @EXPORT_OK = qw(
-    start_worker stop_worker get_worker_stats
-);
+our @EXPORT_OK = qw(start_worker stop_worker get_worker_stats);
 
-# Worker state
-my $worker_tick;            # the running tick loop's Future
-my $concurrency = 3;        # Default max concurrent jobs
-my %running;                # job ID => work still owned by this worker
-my $total_processed = 0;    # Total jobs completed
-my $is_running = 0;
+my @workers;
+my $concurrency = 3;
+my $active = 0;
+my $processed = 0;
+my $running = 0;
 
-#
-# Worker Control
-#
-
-sub start_worker ($max_concurrent //= 3) {
-    return if $is_running;
-
-    $concurrency = $max_concurrent;
-    $is_running = 1;
-
-    $worker_tick = (async sub {
-        while ($is_running) {
-            _check_queue();
-            await Future::IO->sleep(0.1);
-        }
-    })->();
-
-    $worker_tick->on_fail(sub ($error, @) {
-        warn "[worker] tick loop stopped: $error";
-    });
-
+sub start_worker ($limit //= 3) {
+    return if $running;
+    $concurrency = $limit;
+    $running = 1;
+    my $queue = open_queue();
+    @workers = map { _worker($queue) } 1 .. $limit;
     return 1;
 }
 
 async sub stop_worker {
-    $is_running = 0;
-    $worker_tick->cancel if $worker_tick && !$worker_tick->is_ready;
-    undef $worker_tick;
-
-    # The poll is disposable. Let jobs already in progress settle.
-    await Future->wait_all(values %running) if %running;
+    $running = 0;
+    # Finish wakes idle readers. Busy workers keep their jobs and exit
+    # before taking another ID, even when the queue still has items.
+    close_queue();
+    await Future->wait_all(@workers)->without_cancel;
+    $_->get for @workers;
+    @workers = ();
 }
 
 sub get_worker_stats {
     return {
-        active    => scalar keys %running,
-        capacity  => $concurrency,
-        processed => $total_processed,
-        is_running => $is_running,
+        active     => $active,
+        capacity   => $concurrency,
+        processed  => $processed,
+        is_running => $running,
     };
 }
 
-sub _broadcast_worker_stats {
-    broadcast_queue_event('worker_stats', get_worker_stats());
-}
+async sub _worker ($queue) {
+    while ($running) {
+        my $id = await $queue->shift;
+        last unless defined $id;
+        next unless start_job($id);
 
-#
-# Internal Functions
-#
+        my $job = get_job($id);
+        my $cancelled = sub { $job->{status} eq 'cancelled' };
+        my $progress = sub ($percent, $message) {
+            update_progress($id, $percent, $message) unless $cancelled->();
+        };
 
-sub _check_queue {
-    return if keys(%running) >= $concurrency;
-    my $job_id = pop_next_job() or return;
-    my $job = get_job($job_id);
-    my $cancelled = sub { $job->{status} eq 'cancelled' };
-    my $progress = sub ($percent, $message) {
-        update_progress($job_id, $percent, $message) unless $cancelled->();
-    };
-    my $work = $running{$job_id} = execute_job($job, $progress, $cancelled);
-    _broadcast_worker_stats();
-    $work->on_done(sub ($result) {
-        complete_job($job_id, $result) unless $cancelled->();
-    })->on_fail(sub ($error, @) {
-        fail_job($job_id, "$error") unless $cancelled->();
-    })->on_ready(sub {
-        delete $running{$job_id};
-        $total_processed++;
-        _broadcast_worker_stats();
-    });
+        ++$active;
+        try {
+            my $work = execute_job($job, $progress, $cancelled);
+            broadcast_queue_event('worker_stats', get_worker_stats());
+            my $result = await $work;
+            complete_job($id, $result) unless $cancelled->();
+        } catch ($error) {
+            fail_job($id, "$error") unless $cancelled->();
+        }
+        --$active;
+        ++$processed;
+        broadcast_queue_event('worker_stats', get_worker_stats());
+    }
 }
 
 1;
@@ -106,21 +85,15 @@ JobRunner::Worker - Async job execution engine
 
 # DESCRIPTION
 
-Polls the job queue and executes jobs asynchronously up to a configurable
-concurrency limit.
+Each worker waits for an ID on the shared Future::Queue. Shutdown wakes
+idle workers and waits for active jobs to finish.
 
 ## Usage
 
 ```perl
 use JobRunner::Worker qw(start_worker stop_worker get_worker_stats);
 
-# Start worker with max 3 concurrent jobs
 start_worker(3);
-
-# Get worker status
 my $stats = get_worker_stats();
-# { active => 2, capacity => 3, processed => 15, is_running => 1 }
-
-# Stop worker (wait for current jobs to finish)
 await stop_worker();
 ```

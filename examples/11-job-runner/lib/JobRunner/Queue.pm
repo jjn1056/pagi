@@ -3,13 +3,16 @@ package JobRunner::Queue;
 use v5.40;
 
 use Exporter 'import';
+use Future;
+use Future::IO;
+use Future::Queue 0.52;
 use Time::HiRes qw(time);
 
 our @EXPORT_OK = qw(
-    create_job get_job get_all_jobs update_job cancel_job
-    get_pending_jobs get_running_jobs
-    pop_next_job complete_job fail_job
-    update_progress get_progress
+    create_job get_job get_all_jobs cancel_job
+    get_pending_jobs
+    open_queue close_queue start_job complete_job fail_job
+    update_progress
     add_queue_subscriber remove_queue_subscriber broadcast_queue_event
     add_job_subscriber remove_job_subscriber broadcast_job_event
     get_queue_stats clear_completed_jobs
@@ -17,8 +20,8 @@ our @EXPORT_OK = qw(
 
 # Job storage
 my %jobs;               # job_id => job hashref
-my @pending_queue;      # Ordered list of pending job IDs
-my %running_jobs;       # job_id => 1 (currently executing)
+my ($queue, $dispatch);
+my @submitted;          # IDs submitted during this turn of the loop
 my $job_counter = 0;    # Auto-incrementing job ID
 
 # Subscribers for real-time updates
@@ -55,9 +58,18 @@ sub create_job ($type, $params //= {}) {
     };
 
     $jobs{$job_id} = $job;
-    push @pending_queue, $job_id;
 
-    broadcast_queue_event('job_created', _job_summary($job));
+    # A push can resume a worker immediately. Let the caller finish
+    # creating the job and build its pending response first.
+    if ($queue) {
+        push @submitted, $job_id;
+        $dispatch //= Future::IO->sleep(0)->on_done(sub {
+            undef $dispatch;
+            $queue->push(splice @submitted);
+        });
+    }
+
+    broadcast_queue_event('job_created', { %$job });
 
     return $job_id;
 }
@@ -67,17 +79,7 @@ sub get_job ($job_id) {
 }
 
 sub get_all_jobs {
-    return [ map { _job_summary($_) } values %jobs ];
-}
-
-sub update_job ($job_id, $updates) {
-    my $job = $jobs{$job_id} or return;
-
-    for my $key (keys %$updates) {
-        $job->{$key} = $updates->{$key};
-    }
-
-    return $job;
+    return [ map { +{ %$_ } } values %jobs ];
 }
 
 sub cancel_job ($job_id) {
@@ -88,18 +90,8 @@ sub cancel_job ($job_id) {
              || $job->{status} eq STATUS_FAILED
              || $job->{status} eq STATUS_CANCELLED;
 
-    my $was_pending = $job->{status} eq STATUS_PENDING;
-
     $job->{status} = STATUS_CANCELLED;
     $job->{completed_at} = time();
-
-    # Remove from pending queue if it was pending
-    if ($was_pending) {
-        @pending_queue = grep { $_ != $job_id } @pending_queue;
-    }
-
-    # Remove from running if it was running
-    delete $running_jobs{$job_id};
 
     broadcast_queue_event('job_cancelled', { job_id => $job_id });
     broadcast_job_event($job_id, 'cancelled', { job_id => $job_id });
@@ -112,20 +104,31 @@ sub cancel_job ($job_id) {
 #
 
 sub get_pending_jobs {
-    return [ @pending_queue ];
+    return [ sort { $a <=> $b }
+        grep { $jobs{$_}{status} eq STATUS_PENDING } keys %jobs ];
 }
 
-sub get_running_jobs {
-    return [ keys %running_jobs ];
+sub open_queue {
+    $queue = Future::Queue->new;
+    $queue->push(get_pending_jobs()->@*);
+    return $queue;
 }
 
-sub pop_next_job {
-    return unless @pending_queue;
+sub close_queue {
+    return unless $queue;
+    $dispatch->cancel if $dispatch;
+    undef $dispatch;
+    @submitted = ();
+    my $old = $queue;
+    undef $queue;
+    $old->finish;
+}
 
-    my $job_id = shift @pending_queue;
-    my $job = $jobs{$job_id} or return pop_next_job();  # Skip if job was deleted
+sub start_job ($job_id) {
+    # A queued ID can outlive a cancellation or a dashboard clear.
+    my $job = $jobs{$job_id} or return;
+    return unless $job->{status} eq STATUS_PENDING;
 
-    $running_jobs{$job_id} = 1;
     $job->{status} = STATUS_RUNNING;
     $job->{started_at} = time();
     $job->{progress} = { percent => 0, message => 'Starting...' };
@@ -140,8 +143,6 @@ sub pop_next_job {
 
 sub complete_job ($job_id, $result) {
     my $job = $jobs{$job_id} or return;
-
-    delete $running_jobs{$job_id};
 
     $job->{status} = STATUS_COMPLETED;
     $job->{result} = $result;
@@ -165,8 +166,6 @@ sub complete_job ($job_id, $result) {
 
 sub fail_job ($job_id, $error) {
     my $job = $jobs{$job_id} or return;
-
-    delete $running_jobs{$job_id};
 
     $job->{status} = STATUS_FAILED;
     $job->{error} = $error;
@@ -205,11 +204,6 @@ sub update_progress ($job_id, $percent, $message) {
         percent => $percent,
         message => $message,
     });
-}
-
-sub get_progress ($job_id) {
-    my $job = $jobs{$job_id} or return;
-    return $job->{progress};
 }
 
 #
@@ -278,26 +272,9 @@ sub broadcast_job_event ($job_id, $event_type, $data) {
 #
 
 sub get_queue_stats {
-    my $pending   = scalar @pending_queue;
-    my $running   = scalar keys %running_jobs;
-    my $completed = 0;
-    my $failed    = 0;
-    my $cancelled = 0;
-
-    for my $job (values %jobs) {
-        $completed++ if $job->{status} eq STATUS_COMPLETED;
-        $failed++    if $job->{status} eq STATUS_FAILED;
-        $cancelled++ if $job->{status} eq STATUS_CANCELLED;
-    }
-
-    return {
-        pending   => $pending,
-        running   => $running,
-        completed => $completed,
-        failed    => $failed,
-        cancelled => $cancelled,
-        total     => scalar keys %jobs,
-    };
+    my %counts = map { $_ => 0 } qw(pending running completed failed cancelled);
+    ++$counts{$_->{status}} for values %jobs;
+    return { %counts, total => scalar keys %jobs };
 }
 
 sub clear_completed_jobs {
@@ -317,25 +294,6 @@ sub clear_completed_jobs {
     broadcast_queue_event('jobs_cleared', { count => scalar @to_delete });
 
     return scalar @to_delete;
-}
-
-#
-# Helper Functions
-#
-
-sub _job_summary ($job) {
-    return {
-        id         => $job->{id},
-        type       => $job->{type},
-        params     => $job->{params},
-        status     => $job->{status},
-        progress   => $job->{progress},
-        result     => $job->{result},
-        error      => $job->{error},
-        created_at => $job->{created_at},
-        started_at => $job->{started_at},
-        completed_at => $job->{completed_at},
-    };
 }
 
 1;

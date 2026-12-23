@@ -4,8 +4,6 @@ use v5.40;
 
 use Future::AsyncAwait;
 use JSON::MaybeXS;
-use File::Spec;
-use File::Basename;
 
 use JobRunner::Queue qw(
     create_job get_job get_all_jobs cancel_job
@@ -16,111 +14,59 @@ use JobRunner::Worker qw(get_worker_stats);
 
 my $JSON = JSON::MaybeXS->new->utf8->canonical->allow_nonref;
 
-# MIME types for static files
-my %MIME_TYPES = (
-    '.html' => 'text/html; charset=utf-8',
-    '.css'  => 'text/css; charset=utf-8',
-    '.js'   => 'application/javascript; charset=utf-8',
-    '.json' => 'application/json; charset=utf-8',
-    '.png'  => 'image/png',
-    '.jpg'  => 'image/jpeg',
-    '.gif'  => 'image/gif',
-    '.svg'  => 'image/svg+xml',
-    '.ico'  => 'image/x-icon',
-);
+sub handler ($dir) {
+    # Three small assets, loaded once before the server accepts requests.
+    my %types = (
+        '/index.html'    => 'text/html; charset=utf-8',
+        '/js/app.js'     => 'application/javascript; charset=utf-8',
+        '/css/style.css' => 'text/css; charset=utf-8',
+    );
+    my %assets;
+    for my $path (keys %types) {
+        open my $fh, '<:raw', "$dir$path" or die "$dir$path: $!";
+        local $/;
+        $assets{$path} = <$fh>;
+    }
 
-# Path to public directory
-my $PUBLIC_DIR;
-
-sub set_public_dir ($dir) {
-    $PUBLIC_DIR = $dir;
-}
-
-sub handler {
     return async sub ($scope, $receive, $send) {
-        my $method = $scope->{method};
-        my $path = $scope->{path};
-
-        # An interrupted upload must reach the caller before it can enqueue a job.
-        my ($status, $headers, $body);
-        if ($path =~ m{^/api/}) {
-            ($status, $headers, $body) = await _handle_api($method, $path, $receive);
+        my ($method, $path) = @$scope{qw(method path)};
+        $path = '/index.html' if $path eq '/';
+        my ($status, $type, $body);
+        if ($method eq 'GET' && exists $assets{$path}) {
+            ($status, $type, $body) = (200, $types{$path}, $assets{$path});
         } else {
-            ($status, $headers, $body) = _handle_static($path);
+            my ($code, $data) = await _api($method, $path, $receive);
+            ($status, $type, $body) = ($code, 'application/json', $JSON->encode($data));
         }
 
         await $send->({
-            type    => 'http.response.start',
-            status  => $status,
-            headers => $headers,
+            type => 'http.response.start', status => $status,
+            headers => [['content-type', $type]],
         });
-
-        await $send->({
-            type => 'http.response.body',
-            body => $body,
-            more => 0,
-        });
+        await $send->({ type => 'http.response.body', body => $body, more => 0 });
     };
 }
 
-#
-# API Handlers
-#
-
-async sub _handle_api ($method, $path, $receive) {
-    # Parse path
-    my @parts = split '/', $path;
-    shift @parts;  # Remove empty first element
-    shift @parts;  # Remove 'api'
-
-    my $resource = $parts[0] // '';
-
-    # GET /api/stats
-    if ($method eq 'GET' && $path eq '/api/stats') {
-        return _json_response(200, {
-            queue  => get_queue_stats(),
-            worker => get_worker_stats(),
-        });
+async sub _api ($method, $path, $receive) {
+    if ($method eq 'GET') {
+        return (200, { queue => get_queue_stats(), worker => get_worker_stats() })
+            if $path eq '/api/stats';
+        return (200, get_job_types()) if $path eq '/api/job-types';
+        return (200, get_all_jobs()) if $path eq '/api/jobs';
     }
-
-    # GET /api/job-types
-    if ($method eq 'GET' && $path eq '/api/job-types') {
-        return _json_response(200, get_job_types());
+    if ($method eq 'POST') {
+        return await _create_job($receive) if $path eq '/api/jobs';
+        return (200, { cleared => clear_completed_jobs() }) if $path eq '/api/jobs/clear-completed';
     }
-
-    # Job endpoints
-    if ($resource eq 'jobs') {
-        my $job_id = $parts[1];
-
-        # GET /api/jobs
-        if ($method eq 'GET' && !$job_id) {
-            return _json_response(200, get_all_jobs());
-        }
-
-        # POST /api/jobs
-        if ($method eq 'POST' && !$job_id) {
-            return await _create_job($receive);
-        }
-
-        # GET /api/jobs/:id
-        if ($method eq 'GET' && $job_id && !$parts[2]) {
-            return _get_job($job_id);
-        }
-
-        # DELETE /api/jobs/:id
-        if ($method eq 'DELETE' && $job_id && !$parts[2]) {
-            return _cancel_job($job_id);
-        }
-
-        # POST /api/jobs/clear-completed
-        if ($method eq 'POST' && $job_id eq 'clear-completed') {
-            my $count = clear_completed_jobs();
-            return _json_response(200, { cleared => $count });
+    if (my ($id) = $path =~ m{\A/api/jobs/([0-9]+)\z}) {
+        my $job = get_job($id) or return (404, { error => "Job not found: $id" });
+        return (200, $job) if $method eq 'GET';
+        if ($method eq 'DELETE') {
+            return (200, { success => JSON::MaybeXS::true, job_id => $id }) if cancel_job($id);
+            return (400, { error => "Cannot cancel job in status: $job->{status}", job_id => $id });
         }
     }
-
-    # Not found
-    return _json_response(404, { error => "Not found: $path" });
+    return (404, { error => "Not found: $path" });
 }
 
 async sub _create_job ($receive) {
@@ -132,123 +78,16 @@ async sub _create_job ($receive) {
         last unless $event->{more};
     }
 
-    # Parse JSON
     my $data;
-    try {
-        $data = $JSON->decode($body);
-        die "Expected a JSON object\n" unless ref $data eq 'HASH';
-    } catch ($error) {
-        return _json_response(400, { error => "Invalid JSON body" });
-    }
+    try { $data = $JSON->decode($body) }
+    catch ($error) { return (400, { error => 'Invalid JSON body' }) }
+    return (400, { error => 'Invalid JSON body' }) unless ref $data eq 'HASH';
 
-    my $job_type = $data->{job_type};
-    my $params = $data->{params} // {};
-
-    # Validate job type
-    unless ($job_type) {
-        return _json_response(400, { error => "Missing 'job_type' field" });
-    }
-
-    # Validate parameters
-    my ($valid, $error, $normalized_params) = validate_job_params($job_type, $params);
-    unless ($valid) {
-        return _json_response(400, { error => $error });
-    }
-
-    # Create job
-    my $job_id = create_job($job_type, $normalized_params);
-    my $job = get_job($job_id);
-
-    return _json_response(201, {
-        id         => $job->{id},
-        type       => $job->{type},
-        params     => $job->{params},
-        status     => $job->{status},
-        created_at => $job->{created_at},
-    });
-}
-
-sub _get_job ($job_id) {
-    my $job = get_job($job_id);
-
-    unless ($job) {
-        return _json_response(404, { error => "Job not found: $job_id" });
-    }
-
-    return _json_response(200, $job);
-}
-
-sub _cancel_job ($job_id) {
-    my $job = get_job($job_id);
-
-    unless ($job) {
-        return _json_response(404, { error => "Job not found: $job_id" });
-    }
-
-    my $success = cancel_job($job_id);
-
-    if ($success) {
-        return _json_response(200, { success => JSON::MaybeXS::true, job_id => $job_id });
-    } else {
-        return _json_response(400, {
-            error => "Cannot cancel job in status: $job->{status}",
-            job_id => $job_id,
-        });
-    }
-}
-
-#
-# Static File Handler
-#
-
-sub _handle_static ($path) {
-    # Default to index.html
-    $path = '/index.html' if $path eq '/';
-
-    # Security: prevent directory traversal
-    return _json_response(403, { error => "Forbidden" })
-        if $path =~ /\.\./;
-
-    # Build file path
-    my $file_path = File::Spec->catfile($PUBLIC_DIR, $path);
-
-    # Check if file exists
-    unless (-f $file_path) {
-        return _json_response(404, { error => "Not found: $path" });
-    }
-
-    # Read file
-    my $content;
-    {
-        local $/;
-        open my $fh, '<:raw', $file_path or do {
-            return _json_response(500, { error => "Cannot read file" });
-        };
-        $content = <$fh>;
-        close $fh;
-    }
-
-    # Determine MIME type
-    my $ext = lc((fileparse($file_path, qr/\.[^.]*/))[2]);
-    my $mime_type = $MIME_TYPES{$ext} // 'application/octet-stream';
-
-    return (
-        200,
-        [['content-type', $mime_type]],
-        $content
-    );
-}
-
-#
-# Response Helpers
-#
-
-sub _json_response ($status, $data) {
-    return (
-        $status,
-        [['content-type', 'application/json']],
-        $JSON->encode($data)
-    );
+    my $kind = $data->{job_type};
+    my ($valid, $error, $params) = validate_job_params($kind, $data->{params});
+    return (400, { error => $error }) unless $valid;
+    my $job = get_job(create_job($kind, $params));
+    return (201, { $job->%{qw(id type params status created_at)} });
 }
 
 1;

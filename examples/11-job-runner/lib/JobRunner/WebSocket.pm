@@ -5,6 +5,7 @@ use v5.40;
 use Future::AsyncAwait;
 use JSON::MaybeXS;
 use Future;
+use Future::Selector;
 
 use JobRunner::Queue qw(
     create_job get_job get_all_jobs cancel_job clear_completed_jobs
@@ -24,163 +25,100 @@ sub handler {
         await $send->({ type => 'websocket.accept' });
         await $send->({ type => 'websocket.keepalive', interval => 25 });
 
-        # Queue notifications can arrive during a receive. Keep each send
-        # until middleware finishes with it, even when the browser leaves.
+        # Each dashboard owns one input and a bounded backlog. Only the
+        # loop below writes to this socket, including command replies.
         my $id = ++$serial;
-        my (%pending, $sequence, @errors);
+        my (@updates, $wake, $input);
         add_queue_subscriber($id, sub ($event) {
-            return unless $conn->is_connected;
-            my $key = ++$sequence;
-            my $sent = $pending{$key} = _send_json($send, $event);
-            $sent->on_ready(sub ($result) {
-                delete $pending{$key};
-                return unless $result->is_failed;
-                # Keep the exception, including its category and details.
-                try { $result->get } catch ($e) { push @errors, $e }
-                $conn->abort('queue update failed') if $conn->is_connected;
-            });
+            if (@updates == 128) {
+                @updates = (_snapshot());
+            } else {
+                push @updates, $event;
+            }
+            $wake->done if $wake && !$wake->is_ready;
         });
 
-        try {
-            await _send_full_state($send);
-            while (1) {
-                my $event = await $receive->();
-                last if $event->{type} eq 'websocket.disconnect';
-                await _handle_message($event->{text}, $send) if defined $event->{text};
+        my $loop = (async sub {
+            await _send_json($send, _snapshot());
+            my $selector = Future::Selector->new;
+            while ($conn->is_connected) {
+                $selector->add(data => 'input', f => $input = $receive->()) unless $input;
+                unless ($wake) {
+                    $wake = @updates ? Future->done : Future->new;
+                    $selector->add(data => 'update', f => $wake);
+                }
+                my %ready = await $selector->select;
+                if ($ready{input}) {
+                    my $frame = $input->get;
+                    undef $input;
+                    last if $frame->{type} eq 'websocket.disconnect';
+                    my $reply = _command($frame->{text});
+                    if ($reply) {
+                        @updates = () if $reply->{type} eq 'queue_state';
+                        await _send_json($send, $reply);
+                    }
+                }
+                if ($ready{update}) {
+                    undef $wake;
+                    await _send_json($send, shift @updates) if @updates;
+                }
             }
-        } catch ($e) {
-            push @errors, $e;
-        }
-        remove_queue_subscriber($id);
-        await Future->wait_all(values %pending) if %pending;
-        return unless @errors;
+        })->();
 
-        # Several broadcasts can lose the same peer. Surface an independent
-        # failure first, even if the disconnect arrived before it.
-        my @other = grep { !($_ isa Future::Exception && $_->category eq 'pagi.disconnected') } @errors;
-        die $errors[0] unless @other;
-        my $primary = shift @other;
-        warn $_ for @other;
-        die $primary;
+        $loop->on_ready(sub {
+            remove_queue_subscriber($id);
+            $wake->cancel if $wake;
+            $input->cancel if $input;  # This app owns the raw server read.
+        });
+        await $loop;
     };
 }
 
-async sub _handle_message ($text, $send) {
+sub _command ($text) {
+    return unless defined $text;
     my $msg;
     try { $msg = $JSON->decode($text) }
     catch ($error) { return }
     return unless ref $msg eq 'HASH';
 
     my $type = $msg->{type} // '';
+    return _snapshot() if $type eq 'get_state';
+    return { type => 'job_types', job_types => get_job_types() } if $type eq 'get_job_types';
+    return { type => 'pong', ts => $msg->{ts} } if $type eq 'ping';
+    return { type => 'jobs_cleared_ack', cleared => clear_completed_jobs() }
+        if $type eq 'clear_completed';
 
     if ($type eq 'create_job') {
-        await _handle_create_job($msg, $send);
+        my $kind = $msg->{job_type};
+        my ($valid, $error, $params) = validate_job_params($kind, $msg->{params});
+        return { type => 'error', message => $error } unless $valid;
+        return { type => 'job_created_ack', job_id => create_job($kind, $params) };
     }
-    elsif ($type eq 'cancel_job') {
-        await _handle_cancel_job($msg, $send);
+
+    if ($type eq 'cancel_job') {
+        my $id = $msg->{job_id}
+            or return { type => 'error', message => "Missing 'job_id' field" };
+        return { type => 'job_cancelled_ack', job_id => $id, success => JSON::MaybeXS::true }
+            if cancel_job($id);
+        my $job = get_job($id);
+        return { type => 'error', message => $job
+            ? "Cannot cancel job in status: $job->{status}" : "Job not found: $id" };
     }
-    elsif ($type eq 'clear_completed') {
-        await _handle_clear_completed($send);
-    }
-    elsif ($type eq 'get_state') {
-        await _send_full_state($send);
-    }
-    elsif ($type eq 'get_job_types') {
-        await _send_job_types($send);
-    }
-    elsif ($type eq 'ping') {
-        await _send_json($send, { type => 'pong', ts => $msg->{ts} });
-    }
+    return;
 }
 
-async sub _handle_create_job ($msg, $send) {
-    my $job_type = $msg->{job_type};
-    my $params = $msg->{params} // {};
-
-    unless ($job_type) {
-        return await _send_json($send, {
-            type    => 'error',
-            message => "Missing 'job_type' field",
-        });
-    }
-
-    # Validate parameters
-    my ($valid, $error, $normalized_params) = validate_job_params($job_type, $params);
-    unless ($valid) {
-        return await _send_json($send, {
-            type    => 'error',
-            message => $error,
-        });
-    }
-
-    # Create job (queue will broadcast job_created event)
-    my $job_id = create_job($job_type, $normalized_params);
-
-    await _send_json($send, {
-        type   => 'job_created_ack',
-        job_id => $job_id,
-    });
-}
-
-async sub _handle_cancel_job ($msg, $send) {
-    my $job_id = $msg->{job_id};
-
-    unless ($job_id) {
-        return await _send_json($send, {
-            type    => 'error',
-            message => "Missing 'job_id' field",
-        });
-    }
-
-    my $success = cancel_job($job_id);
-
-    if ($success) {
-        await _send_json($send, {
-            type    => 'job_cancelled_ack',
-            job_id  => $job_id,
-            success => JSON::MaybeXS::true,
-        });
-    } else {
-        my $job = get_job($job_id);
-        await _send_json($send, {
-            type    => 'error',
-            message => $job
-                ? "Cannot cancel job in status: $job->{status}"
-                : "Job not found: $job_id",
-        });
-    }
-}
-
-async sub _handle_clear_completed ($send) {
-    my $count = clear_completed_jobs();
-    await _send_json($send, {
-        type    => 'jobs_cleared_ack',
-        cleared => $count,
-    });
-}
-
-async sub _send_full_state ($send) {
-    await _send_json($send, {
+sub _snapshot {
+    return {
         type      => 'queue_state',
         jobs      => get_all_jobs(),
         stats     => get_queue_stats(),
         worker    => get_worker_stats(),
         job_types => get_job_types(),
-    });
+    };
 }
 
-async sub _send_job_types ($send) {
-    await _send_json($send, {
-        type      => 'job_types',
-        job_types => get_job_types(),
-    });
-}
-
-async sub _send_json ($send, $data) {
-    await $send->({
-        type => 'websocket.send',
-        text => $JSON->encode($data),
-    });
+sub _send_json ($send, $data) {
+    return $send->({ type => 'websocket.send', text => $JSON->encode($data) });
 }
 
 1;

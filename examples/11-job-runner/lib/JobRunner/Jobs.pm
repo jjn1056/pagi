@@ -8,7 +8,7 @@ use Future::AsyncAwait;
 use Future::IO;
 
 our @EXPORT_OK = qw(
-    get_job_types get_job_type
+    get_job_types
     validate_job_params execute_job
 );
 
@@ -103,15 +103,9 @@ sub get_job_types {
     ];
 }
 
-sub get_job_type ($name) {
-    return $JOB_TYPES{$name};
-}
-
-#
-# Parameter Validation
-#
-
 sub validate_job_params ($type_name, $params //= {}) {
+    return (0, "Missing 'job_type' field") unless $type_name;
+    return (0, 'Expected a params object') unless ref $params eq 'HASH';
     my $job_type = $JOB_TYPES{$type_name};
 
     unless ($job_type) {
@@ -151,15 +145,6 @@ sub validate_job_params ($type_name, $params //= {}) {
                 return (0, "Parameter '$name' is too long (max $param_def->{max_length})");
             }
         }
-        elsif ($param_def->{type} eq 'array') {
-            unless (ref $value eq 'ARRAY') {
-                return (0, "Parameter '$name' must be an array");
-            }
-            if (defined $param_def->{max_items} && @$value > $param_def->{max_items}) {
-                return (0, "Parameter '$name' has too many items (max $param_def->{max_items})");
-            }
-        }
-
         # Store validated/normalized value back
         $params->{$name} = $value;
     }

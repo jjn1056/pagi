@@ -10,9 +10,11 @@ requires 'perl', '5.024';  # see "Perl version support" in PAGI.pm
 
 on 'test' => sub {
     requires 'Test2::V0',          '0.000159';
+    requires 'Future',             '0.51';
     requires 'Future::AsyncAwait', '0.38';
     requires 'IO::Async',          '0.78';
     requires 'Future::IO',         '0.08';
+    requires 'Future::Queue',      '0.52';
     requires 'Test::Pod',          '1.41';
 };
 
