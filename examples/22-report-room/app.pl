@@ -1,7 +1,7 @@
 use v5.40;
 use File::Basename qw(dirname);
 use File::Spec;
-use Future;
+use Future 0.51;
 use Future::AsyncAwait;
 use Future::IO;
 use JSON::PP qw(encode_json);
@@ -18,37 +18,22 @@ my ($current, $serial);
 # The worker owns the batch. It keeps the result for late arrivals.
 sub start_batch ($mode) {
     my $job = Batch::start(++$serial, $mode);
-    my $waiting = $job->{waiting} = {};
-    $job->{work}->on_ready(sub {
-        for my $id (keys %$waiting) {
-            # A reader can resume immediately and retire another reader.
-            my $viewer = delete $waiting->{$id} or next;
-            $viewer->done(1);
-        }
-    });
+    # Wake viewers on either outcome. The batch keeps the rows or failure.
+    $job->{finished} = Future->wait_all($job->{work});
     return $job;
 }
 
-# One disposable Future per viewer. A true result means the job settled,
-# including a failure or a successful report with no matching sales.
-async sub watch ($job, $conn, $short) {
-    return 1 if $job->{work}->is_ready;
-
-    my $id = ++$job->{serial};
-    my $view = $job->{waiting}{$id} = Future->new;
+sub watch ($job, $conn, $short) {
+    return Future->done if $job->{work}->is_ready;
+    my @deadline = $short ? (Future::IO->sleep(2)) : ();
+    my $wait = Future->wait_any(
+        also => $job->{finished},
+        $conn->end_future,
+        @deadline,
+    );
     ++$job->{state}{waiting};
-    my $leave = sub {
-        my $pending = delete $job->{waiting}{$id} or return;
-        $pending->done(0);
-    };
-    my $registration = $conn->on_end($leave);
-    my $timer = $short ? Future::IO->sleep(2)->on_ready($leave) : undef;
-    my $finished = await $view;
-    --$job->{state}{waiting};
-    $registration->remove;
-    $timer->cancel if $timer && !$timer->is_ready;
-    $timer->get if $timer && $timer->is_failed;
-    return $finished;
+    $wait->on_ready(sub { --$job->{state}{waiting} });
+    return $wait;
 }
 
 async sub stream ($scope, $send) {
@@ -61,10 +46,10 @@ async sub stream ($scope, $send) {
     if ($job && defined $id && $id == $job->{state}{id}) {
         await $send->({ type => 'sse.send', event => 'joined', data => "$id" });
         return unless $conn->is_connected;
-        my $finished = await watch($job, $conn, $short);
+        await watch($job, $conn, $short);
         return unless $conn->is_connected;
 
-        if (!$finished) {
+        if (!$job->{work}->is_ready) {
             ($event, $data) = ('withdrawn', 'Stopped waiting after 2 seconds.');
         } elsif ($job->{work}->is_failed) {
             ($event, $data) = ('failed', $job->{state}{status});
@@ -77,16 +62,13 @@ async sub stream ($scope, $send) {
 }
 
 async sub lifespan ($receive, $send) {
-    while (1) {
-        my $event = await $receive->();
-        if ($event->{type} eq 'lifespan.startup') {
-            await $send->({ type => 'lifespan.startup.complete' });
-        } elsif ($event->{type} eq 'lifespan.shutdown') {
-            # Batch already logs failures. Wait for the child to be reaped.
-            await Future->wait_all($current->{work}) if $current;
-            return await $send->({ type => 'lifespan.shutdown.complete' });
-        }
-    }
+    await $receive->();  # lifespan.startup
+    await $send->({ type => 'lifespan.startup.complete' });
+
+    await $receive->();  # lifespan.shutdown
+    # Batch already logs failures. Wait for the child to be reaped.
+    await $current->{finished} if $current;
+    return await $send->({ type => 'lifespan.shutdown.complete' });
 }
 
 async sub ($scope, $receive, $send) {

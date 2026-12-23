@@ -1,9 +1,8 @@
 # Run this example with the reference server:
 #   pagi-server app.pl --port 5014
 requires 'perl', '5.040';
-requires 'Future';
+requires 'Future', '0.51';
 requires 'Future::AsyncAwait', '0.66';
 requires 'Future::IO';
-requires 'Future::Selector';
 requires 'PAGI::Server';       # the reference server (provides pagi-server)
 # JSON::PP is core.

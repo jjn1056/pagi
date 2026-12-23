@@ -11,35 +11,14 @@ plan skip_all => 'examples use Perl 5.40' if $] < 5.040;
 $SIG{ALRM} = sub { die "example timed out\n" };
 alarm 20;
 
-{
-    package Local::Connection;
-    sub is_connected { !$_[0]{gone} }
-    sub disconnect_reason { $_[0]{gone} }
-    sub disconnect_detail { $_[0]{detail} }
-    sub close_code { 1000 }
-    sub abort { $_[0]{detail} = $_[1]; $_[0]->end('app_abort') }
-    sub end {
-        my ($self, $reason) = @_;
-        $self->{gone} = $reason || 'client_closed';
-        $_->($self->{gone}, $self->{detail}) for values %{$self->{hooks}};
-        $self->{end}->done($self->{gone}) if $self->{end};
-    }
-    sub end_future { $_[0]{end} ||= Future->new }
-    # This fixture only simulates abnormal endings.
-    sub on_disconnect { shift->on_end(@_) }
-    sub on_end {
-        my ($self, $cb) = @_;
-        my $id = ++$self->{serial};
-        $self->{hooks}{$id} = $cb;
-        return bless [$self->{hooks}, $id], 'Local::Hook';
-    }
-    sub Local::Hook::remove { delete $_[0][0]{$_[0][1]} }
-}
+use lib "$FindBin::Bin/lib";
+use ExampleConnection;
 
 my %apps;
 my $selectors = eval { require Future::Selector; 1 };
 for my $id (qw(02 04 05 13 18 19 20 21)) {
-    next if !$selectors && ($id eq '18' || $id eq '20');
+    next if !$selectors && $id eq '18';
+    next if $id eq '21' && !eval { require WWW::Form::UrlEncoded; 1 };
     my ($file) = glob "$FindBin::Bin/../examples/$id-*/app.pl";
     $apps{$id} = eval "package Example$id; do \$file" or die "$id: $@ $!";
 }
@@ -62,13 +41,14 @@ sub deliver {
 
 sub run_app {
     my ($id, $held, $query) = @_;
+    plan skip_all => 'requires WWW::Form::UrlEncoded' if $id eq '21' && !$apps{$id};
     @timers = @events = @queue = @warnings = ();
     $input = undef;
     $late_send = undef;
     $hold = $held;
     $gate = Future->new;
-    $conn = bless {}, 'Local::Connection';
-    my $type = $id =~ /^(04|18)$/ ? 'websocket' : $id =~ /^(02|20)$/ ? 'http' : 'sse';
+    $conn = ExampleConnection->new;
+    my $type = $id =~ /^(04|18|19)$/ ? 'websocket' : $id =~ /^(02|20)$/ ? 'http' : 'sse';
     deliver({type => 'websocket.connect'}) if $type eq 'websocket';
     return $apps{$id}->({type => $type, 'pagi.connection' => $conn, query_string => $query},
         sub { @queue ? Future->done(shift @queue) : ($input = Future->new) },
@@ -84,7 +64,7 @@ sub tick { $timers[-1]->done }
 subtest 'the mini-framework route owns the timer and suppresses a late reply' => sub {
     my $app = do "$FindBin::Bin/../examples/mini-framework/app.pl" or die $@ || $!;
     for my $leave (0, 1) {
-        my $connection = bless {}, 'Local::Connection';
+        my $connection = ExampleConnection->new;
         my @sent;
         my $call = $app->({type => 'http', method => 'GET', path => '/slow/3',
             'pagi.connection' => $connection}, sub { die 'unexpected receive' },
@@ -148,7 +128,7 @@ subtest 'a peer can leave before the WebSocket handshake' => sub {
     for my $id (qw(04 18 19)) {
         next unless $apps{$id};
         my $reads = 0;
-        my $call = $apps{$id}->({type => 'websocket', 'pagi.connection' => bless({}, 'Local::Connection')},
+        my $call = $apps{$id}->({type => 'websocket', 'pagi.connection' => ExampleConnection->new},
             sub { die 'extra receive' if $reads++; Future->done({type => 'websocket.disconnect'}) },
             sub { die 'unexpected accept' });
         ok $call->is_done, "$id returns without accepting";
@@ -156,7 +136,7 @@ subtest 'a peer can leave before the WebSocket handshake' => sub {
 };
 
 subtest '13 works with a transport that only reports buffered_amount' => sub {
-    my $connection = bless {}, 'Local::Connection';
+    my $connection = ExampleConnection->new;
     my $buffer = bless { bytes => 40_000 }, 'Local::Buffer';
     sub Local::Buffer::buffered_amount { $_[0]{bytes} }
     my @sent;
@@ -206,6 +186,13 @@ subtest '05 observes a send failure after disconnect' => sub {
     is types(), [qw(sse.start sse.send)];
 };
 
+subtest '21 decodes query parameters and uses the last value' => sub {
+    my $app = run_app('21', 0, 'n=3&%6E=%31&every=0');
+    tick();
+    ok $app->is_done;
+    is types(), [qw(sse.start sse.send sse.close)];
+};
+
 subtest '21 interrupts a long private timer on disconnect' => sub {
     my $app = run_app('21', 0, 'every=300');
     $conn->end;
@@ -213,6 +200,18 @@ subtest '21 interrupts a long private timer on disconnect' => sub {
     ok $app->is_done;
     is types(), ['sse.start'];
     like $warnings[0], qr/client_closed/;
+};
+
+subtest '21 retires each end observer before sending' => sub {
+    my $app = run_app('21', 3, 'every=300');
+    tick();
+    is scalar keys %{$conn->{hooks}}, 1, 'only the second timer is waiting';
+    tick();
+    is scalar keys %{$conn->{hooks}}, 0, 'no timer callback during the send';
+    $conn->end;
+    ok !$app->is_ready && !$gate->is_ready, 'still awaiting the send';
+    $gate->fail("audit failed\n", 'audit');
+    is [$app->failure], ["audit failed\n", 'audit'];
 };
 
 subtest '18 input across a held tick and one owner of Close' => sub {
@@ -232,19 +231,131 @@ subtest '18 input across a held tick and one owner of Close' => sub {
     is types(), ['websocket.accept'];
 };
 
-subtest '20 EOF during a tick waits before the final total' => sub {
+subtest '18 a failed tick send releases the bare server read' => sub {
     plan skip_all => 'requires Future::Selector' unless $selectors;
-    my $app = run_app('20', 2);
+    my $app = run_app('18', 2);
     tick();
-    deliver({type => 'http.request', body => "3\n-1\n", more => 0});
-    is scalar @events, 2;
+    ok !$input->is_ready, 'the read survived the tick';
+    $gate->fail("write failed\n");
+    ok $input->is_cancelled, 'the app owns this read';
+    ok $app->is_failed;
+    is scalar $app->failure, "write failed\n" if $app->is_failed;
+    is types(), [qw(websocket.accept websocket.send)];
+    $app->cancel unless $app->is_ready;
+};
+
+subtest '19 shutdown counts only successful session saves' => sub {
+    local $apps{19} = do {
+        package Example19Count;
+        do "$FindBin::Bin/../examples/19-shutdown-cleanup/app.pl" or die $@ || $!;
+    };
+    my $log = '';
+    open local *STDERR, '>', \$log or die $!;
+    my $stop = Future->new;
+    my @reads = (Future->done({type => 'lifespan.startup'}), $stop);
+    my @sent;
+    my $run = $apps{19}->({type => 'lifespan'}, sub { shift @reads or die 'extra receive' },
+        sub { push @sent, $_[0]{type}; Future->done });
+    is \@sent, ['lifespan.startup.complete'];
+    ok !$run->is_ready;
+
+    my $saved = run_app('19');
+    deliver({type => 'websocket.disconnect', code => 1000});
+    tick();
+    ok $saved->is_done;
+    my $failed = run_app('19');
+    deliver({type => 'websocket.disconnect', code => 1000});
+    $timers[0]->fail("store failed\n", 'store');
+    is [$failed->failure], ["store failed\n", 'store'];
+
+    unlike $log, qr/shutdown:/;
+    $stop->done({type => 'lifespan.shutdown'});
+    ok $run->is_done;
+    is \@reads, [];
+    is \@sent, [qw(lifespan.startup.complete lifespan.shutdown.complete)];
+    like $log, qr/^shutdown: 1 session\(s\) saved$/m;
+};
+
+subtest '19 saves the message before propagating a failed acknowledgement' => sub {
+    my $log = '';
+    open local *STDERR, '>', \$log or die $!;
+    my $app = run_app('19', 2);
+    deliver({type => 'websocket.receive', text => 'hello'});
+    is $events[-1]{text}, 'noted: 1';
+    $conn->end;
+    ok !$app->is_ready && !@timers, 'wait for the acknowledgement to settle';
+    my @failure = ("peer left\n", 'pagi.disconnected', 'client_closed');
+    $gate->fail(@failure);
+    is scalar @timers, 1, 'started exactly one save';
+    ok !$app->is_ready, 'the caller still owns the pending save';
+    tick() if @timers;
+    like $log, qr/saved 1 message/, 'includes the unacknowledged message';
+    is [$app->failure], \@failure;
+    is types(), [qw(websocket.accept websocket.send)];
+};
+
+subtest '19 the server identifies shutdown even if a peer uses the same Close' => sub {
+    for my $reason (qw(client_closed server_shutdown)) {
+        my $log = '';
+        open local *STDERR, '>', \$log or die $!;
+        my $app = run_app('19');
+        $conn->end($reason);
+        deliver({type => 'websocket.disconnect', code => 1012, reason => 'server_shutdown'});
+        my $why = $reason eq 'server_shutdown' ? 'server shutdown' : 'client left';
+        like $log, qr/ended \(\Q$why\E, code 1012\)/;
+        ok !$app->is_ready, 'wait for the session store';
+        tick();
+        ok $app->is_done;
+        like $log, qr/saved 0 message/;
+        is types(), ['websocket.accept'];
+    }
+};
+
+subtest '19 preserves an independent read error if saving also fails' => sub {
+    my $app = run_app('19');
+    $input->fail("read audit failed\n", 'audit', 42);
+    ok !$app->is_ready, 'a failed receive also starts cleanup';
+    $timers[0]->fail("store failed\n", 'store') if @timers;
+    is [$app->failure], ["store failed\n", 'store'];
+    like \@warnings, [qr/read audit failed/];
+};
+
+subtest '20 echoes before EOF and waits for each send before reading again' => sub {
+    my $app = run_app('20', 2);
+    my $first = $input;
+    deliver({type => 'http.request', body => "3\n-", more => 1});
+    is $events[1]{body}, "got 3, total 3\n";
+    is $input, exact_ref($first), 'no second read during a slow write';
     ok !$app->is_ready && !$gate->is_ready;
     $gate->done;
+    ok !$input->is_ready, 'waiting for the rest of the number';
+    deliver({type => 'http.request', body => '1', more => 0});
     ok $app->is_done;
     is [map { $_->{body} } @events[1..$#events]],
-        ["tick 1: 0 numbers so far\n", "got 3, total 3\n", "got -1, total 2\n", "done: 2 numbers, total 2\n"];
-    is $events[-1]{more}, 0;
-    ok !grep { !$_->is_ready } @timers;
+        ["got 3, total 3\n", "got -1, total 2\n", "done: 2 numbers, total 2\n"];
+    is [map { $_->{more} } @events[1..$#events]], [1, 1, 0];
+};
+
+subtest '20 a failed read never completes a partial line or sends the summary' => sub {
+    my $app = run_app('20');
+    deliver({type => 'http.request', body => "5\n1", more => 1});
+    my @failure = ("upload cut short\n", 'pagi.disconnected', 'client_closed');
+    $conn->end;
+    $input->fail(@failure);
+    is [$app->failure], \@failure;
+    is types(), [qw(http.response.start http.response.body)];
+    is $events[-1]{body}, "got 5, total 5\n";
+};
+
+subtest '20 a failed echo stops the remaining lines and summary' => sub {
+    my $app = run_app('20', 2);
+    deliver({type => 'http.request', body => "3\n4\n", more => 0});
+    $conn->end;
+    ok !$app->is_ready, 'still owns the pending send';
+    my @failure = ("audit failed\n", 'audit', 42);
+    $gate->fail(@failure);
+    is [$app->failure], \@failure;
+    is types(), [qw(http.response.start http.response.body)];
 };
 
 for my $failure ('', 'tick', 'error', 'close', 'source') {
@@ -267,6 +378,19 @@ for my $failure ('', 'tick', 'error', 'close', 'source') {
         else { is \@warnings, [] }
     };
 }
+subtest '21 a disconnect during the last event needs no close' => sub {
+    for my $query ('n=1', 'fail=1') {
+        my $app = run_app('21', 2, $query);
+        tick();
+        $conn->end;
+        ok !$app->is_ready && !$gate->is_ready;
+        $gate->done;
+        ok $app->is_done && !$late_send, 'no late write';
+        is types(), [qw(sse.start sse.send)];
+        is $events[-1]{event}, $query eq 'n=1' ? 'tick' : 'error';
+    }
+};
+
 subtest '21 a broken timer is not a feed outage' => sub {
     my $app = run_app('21', 0, 'n=1&deadline=5');
     $timers[1]->fail("clock failed\n", 'clock', 42);
@@ -275,12 +399,55 @@ subtest '21 a broken timer is not a feed outage' => sub {
     ok $timers[0]->is_cancelled, 'deadline disarmed';
 };
 
+for my $query ('n=1', 'n=1&deadline=0') {
+    subtest "21 only the tick timer for $query" => sub {
+        my $app = run_app('21', 0, $query);
+        is scalar @timers, 1;
+        tick();
+        ok $app->is_done;
+        is types(), [qw(sse.start sse.send sse.close)];
+        is scalar keys %{$conn->{hooks}}, 0;
+    };
+}
+
 subtest '21 deadline interrupts idle wait' => sub {
-    my $app = run_app('21', 0, 'deadline=2');
+    my $app = run_app('21', 0, 'every=300&deadline=2');
     $timers[0]->done;
     ok $app->is_done && $timers[1]->is_cancelled;
     is types(), ['sse.start'];
     like $warnings[0], qr/app_abort/;
 };
+
+for my $held (2, 3) {
+    my $event = $held == 2 ? 'sse.send' : 'sse.close';
+    my $query = $held == 2 ? 'deadline=2' : 'n=1&deadline=2';
+    for my $outcome (qw(success failure)) {
+        subtest "21 deadline during $event preserves $outcome" => sub {
+            my $app = run_app('21', $held, $query);
+            tick();
+            is $events[-1]{type}, $event;
+            is scalar keys %{$conn->{hooks}}, 0, 'tick observer retired';
+
+            $timers[0]->done;
+            is $conn->disconnect_reason, 'app_abort';
+            is $conn->disconnect_detail, 'gave up after 2s';
+            ok !$gate->is_ready && !$app->is_ready, 'middleware still owns the write';
+
+            if ($outcome eq 'failure') {
+                my @failure = ("audit failed\n", 'audit', 37);
+                $gate->fail(@failure);
+                is [$app->failure], \@failure;
+            } else {
+                $gate->done;
+                ok $app->is_done;
+            }
+            is scalar @events, $held;
+            ok !$late_send, 'no late close';
+            is scalar keys %{$conn->{hooks}}, 0;
+            ok !grep { !$_->is_ready } @timers;
+        };
+    }
+}
+
 alarm 0;
 done_testing;

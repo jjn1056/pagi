@@ -329,9 +329,16 @@ examples above).
 =item *
 
 B<Disposable alternatives.> C<< Future->wait_any(@f) >> completes on
-the first result and cancels the remaining operations. Use it when
-you have finished with every losing operation. For instance, lifespan
-shutdown can stop the worker's timers.
+the first success or failure and cancels the other pending operations
+by default. For instance, lifespan shutdown can stop the worker's timers.
+
+=item *
+
+B<Shared work.> With L<Future|Future/CONVERGENT FUTURES> 0.51 or newer,
+C<< Future->wait_any(also => $shared, $private) >> protects C<$shared>
+from cancellation. If the shared work finishes first, the private wait
+is cancelled. If the private wait finishes first, other viewers can
+still receive the shared result.
 
 =item *
 
@@ -353,14 +360,21 @@ Register each Future once. Keep it in the selector until you consume
 its result. Repeatedly attaching callbacks to a pending receive on
 each tick can leave thousands of callbacks waiting for a single message.
 
-Watch one C<end_future>, one receive and one timer. Check C<is_connected>
-before starting new waits and again when the selector wakes. The server
-can already know the client left while the end notification is still
-queued. A selector can return several pairs. Handle one per turn and
-keep the others until the next turn.
+F<examples/18-bidirectional-websocket/app.pl> reads directly from the
+server. One selector watches a receive and a timer. When both are ready,
+the loop handles input first so C<bye> or a peer Close can stop the tick.
+Otherwise it handles both results. It awaits each send directly and
+cancels any outstanding server read and timer on exit.
 
-The examples use C<on_ready> to tell the selector when input is ready.
-This leaves the receive result for exactly one reader. The loop calls
+F<examples/18-bidirectional-websocket/wrapped-receive.pl> shows what
+changes when the receive includes an audit that must finish. Add one
+C<end_future> to the selector so the timer can stop while the audit
+runs. Check C<is_connected> before starting new waits and again when
+the selector wakes. The server can already know the client left while
+the end notification is still queued.
+
+The second handler uses C<on_ready> to tell the selector when input is
+ready. This leaves the receive result for exactly one reader. The loop calls
 C<get> when it handles the input. If the loop exits first, cleanup awaits
 the receive instead. An output failure can leave a server read waiting
 for input. If the scope is still live, use C<abort> to wake the read.
@@ -372,69 +386,81 @@ Release the private timer and end observer whenever the loop exits.
 Only explicit cancellation of the handler cancels the pending receive.
 A client disconnect still lets receive middleware finish.
 
-F<examples/18-bidirectional-websocket> and F<examples/20-streaming-echo>
-show the full loop and cleanup. They give input priority so a local
-Close or HTTP EOF stops ticks immediately. One loop awaits each send
-directly. A send already in progress can still finish or fail while
-the peer is gone. Await required cleanup directly as well.
+A send already in progress can still finish or fail after the peer
+leaves. Await required cleanup directly as well.
+
+For a simpler case, see F<examples/20-streaming-echo>. The HTTP handler
+sends a running total for each line of input. Nothing else needs to
+wake it while it waits for the next chunk, so it can alternate
+C<< await $receive->() >> and C<< await $send->(...) >>.
 
 =head2 A periodic source, rooted in lifespan
 
-A worked example: a ticker that fires every couple of seconds, plus a long-poll
-endpoint that lets a client wait for the next tick. The runnable version is
-F<examples/14-periodic-events>; the essentials follow.
+In F<examples/14-periodic-events> a worker publishes a tick every
+two seconds and counts a heartbeat every five seconds. The lifespan
+handler owns both loops. Closing a browser tab ends one viewer's wait
+and leaves both loops running.
 
-The source and the request handlers must rendezvous: the source produces ticks,
-the handlers wait for them. Share that rendezvous as a small B<object> stored in
-C<< $scope->{state} >>. This matters because each request scope receives a
-B<shallow copy> of the lifespan state -- the I<values> (object references) are
-shared, but the top-level keys are private to each copy. So store one object and
-reach it through that shared reference; never reassign a top-level C<state> key
-and expect other scopes to see it (see L<PAGI::Spec::Lifespan/Lifespan State>).
-Each request gets its own waiter. The hub removes it on disconnect or
-delivery. A new subscription created while publishing waits for the
-next tick. This is the raw Future version from the example.
+Store a hub object in C<< $scope->{state} >> at startup. Each request gets
+a B<shallow copy> of that state. All requests in the worker share the
+same hub, even though each request can replace its own top-level keys
+(see L<PAGI::Spec::Lifespan/Lifespan State>).
+
+The hub counts every tick, even when nobody is listening. The first
+viewer to call C<next_tick> creates a Future that other viewers share.
+C<publish> removes it before calling C<done> because a viewer can resume
+inside C<done> and immediately ask for the next tick.
+
+    use v5.40;
+    use Future 0.51;
+    use Future::AsyncAwait;
+    use Future::IO;
 
     package TickHub {
-        sub new { bless { count => 0, beats => 0, waiters => {} }, shift }
+        sub new ($class) { bless { count => 0, beats => 0 }, $class }
 
-        sub count { $_[0]{count} }
-        sub beats { $_[0]{beats} }
+        sub count ($self)     { $self->{count} }
+        sub beats ($self)     { $self->{beats} }
+        sub beat ($self)      { ++$self->{beats} }
+        sub next_tick ($self) { $self->{tick} //= Future->new }
 
-        # Subscribe to the next tick: returns a Future that resolves with the new
-        # tick count. Non-blocking -- the caller awaits it while others are served.
-        sub next_tick {
-            my ($self, $conn) = @_;
-            my $id = ++$self->{serial};
-            my $tick = $self->{waiters}{$id} = Future->new;
-            # Retire this listener without stopping either worker timer.
-            my $registration = $conn->on_end(sub {
-                my $pending = delete $self->{waiters}{$id} or return;
-                $pending->done(undef);
-            });
-            $tick->on_ready(sub { $registration->remove });
-            return $tick;
-        }
-
-        sub publish {
-            my ($self) = @_;
-            my $count = ++$self->{count};
-            # A reader may resubscribe synchronously. Wake only the old readers.
-            for my $id (keys %{ $self->{waiters} }) {
-                my $tick = delete $self->{waiters}{$id} or next;
-                $tick->done($count) unless $tick->is_ready;
-            }
-            return;
+        sub publish ($self) {
+            my $number = ++$self->{count};
+            # A reader can ask for another tick inside done.
+            my $waiting = delete $self->{tick} or return;
+            $waiting->done($number);
         }
     }
 
-The lifespan handler starts two timers. Each tick wakes waiting
-requests every two seconds. A heartbeat updates a counter every five
-seconds. The selector replaces each expired timer independently.
-C<< await Future->wait_any($shutdown, $sources) >> stops both timers
-at shutdown and lets a source failure reach the lifespan handler.
-Each worker has its own hub. A feed shared across workers needs a
-source accessible to all of them.
+Each call to C<every> runs a synchronous action after each sleep. The
+Future represents the entire loop, so a single tick never wins the
+C<wait_any>. The next standard lifespan event after startup is shutdown.
+
+    async sub every ($seconds, $action) {
+        while (1) {
+            await Future::IO->sleep($seconds);
+            $action->();
+        }
+    }
+
+    async sub handle_lifespan ($scope, $receive, $send) {
+        await $receive->();  # lifespan.startup
+        my $hub = $scope->{state}{ticks} = TickHub->new;
+        await $send->({ type => 'lifespan.startup.complete' });
+
+        # Shutdown stops both loops. A timer failure stops its sibling and propagates.
+        await Future->wait_any(
+            every(2, sub { $hub->publish }),
+            every(5, sub { $hub->beat }),
+            $receive->(),  # lifespan.shutdown
+        );
+        await $send->({ type => 'lifespan.shutdown.complete' });
+    }
+
+On shutdown, C<wait_any> cancels both loops and their pending sleeps.
+A failure in either loop stops the other and reaches the lifespan
+handler. Request handlers wait for individual ticks. Only the lifespan
+handler owns the loops.
 
 =head2 Choosing where to handle a tick
 
@@ -442,15 +468,17 @@ In F<examples/14-periodic-events> the C</stream> route subscribes
 directly to the hub. It needs no request data, so it can wait for
 the next tick without calling C<$receive>.
 
-    use v5.26;
-    use warnings;
+    use v5.40;
+    use Future 0.51;
     use Future::AsyncAwait;
 
-    async sub send_ticks {
-        my ($scope, $send, $hub) = @_;
+    async sub send_ticks ($scope, $send, $hub) {
         my $conn = $scope->{'pagi.connection'};
         while ($conn->is_connected) {
-            my $tick = await $hub->next_tick($conn);
+            my $tick = await Future->wait_any(
+                also => $hub->next_tick,
+                $conn->end_future,
+            );
             last unless $conn->is_connected;
             await $send->({
                 type => 'http.response.body', body => qq({"tick":$tick}\n), more => 1,
@@ -458,19 +486,37 @@ the next tick without calling C<$receive>.
         }
     }
 
-Disconnect wakes this subscriber with C<undef>. The worker continues to
-publish ticks for the other clients.
+C<< also => >> applies only to the tick. Each wait gets a fresh
+C<end_future> because a winning tick cancels this viewer's end observer.
+Check C<is_connected> before using the result. A disconnect can win the
+wait or the server can record it before delivering the notification.
+
+The handler subscribes again after each send. If two ticks arrive
+during a slow send, this viewer misses them. Other viewers can still
+receive both.
+
+A pending shared Future can retain a callback record for each completed
+wait until it fires. Here the tick normally arrives within two seconds.
+For an indefinitely pending input, avoid adding a new callback on every
+iteration. Use a persistent selector or a removable subscription.
 
 In F<examples/17-event-middleware> the middleware owns the ticker. This
 lets other layers inside it log or transform ticks alongside protocol
-events. One selector per request keeps a receive and a subscription.
-If both complete together, the wrapper returns one event and saves
+events. One selector per request keeps a receive and a private wait for
+the shared tick. With just one input, C<< Future->wait_any(also => $tick) >>
+gives the middleware a wait it can cancel on exit without cancelling the
+tick. If both inputs are ready, the wrapper returns one event and saves
 the other for the next call. Once the HTTP response has started, the
 handler can read ticks and protocol events from the same C<$receive>.
 
-An interrupted read or write fails at C<await>. The C<http.disconnect>
-event covers clean completion. The middleware uses C<on_disconnect>
-to log an interruption even when the handler is waiting on output.
+An interrupted read or write fails at C<await>. The middleware uses
+C<on_disconnect> to log an interruption even when the handler is
+waiting on output.
+
+If another layer finishes the response, C<$receive> returns
+C<http.disconnect>. Handle it before filtering for ticks. Otherwise
+C<next> can send the loop straight back to C<$receive>, which can
+return the same event immediately.
 
     use v5.40;
     use Future::AsyncAwait;
@@ -507,9 +553,9 @@ The B<wrong> fix is to pin the orphan in a package variable:
 
 That stops the garbage collection, but it is a side-pointer outside the tree: the
 source's failures go nowhere (you must bolt on your own C<< ->on_fail >>), and
-nothing coordinates its shutdown. The B<right> fix is to give the future a parent
--- root it in the lifespan scope as above, where the selector retains it,
-propagates its errors, and cancels it cleanly on shutdown.
+nothing coordinates its shutdown. Give the Future a parent in the
+lifespan handler. In the periodic example, C<wait_any> keeps the loops
+alive, propagates errors and cancels both loops at shutdown.
 
 See also L<PAGI::Building> for using this pattern to build event-driven layers
 on PAGI.

@@ -7,23 +7,9 @@ use JSON::PP qw(decode_json);
 
 plan skip_all => 'examples use Perl 5.40' if $] < 5.040;
 
-{
-    package Local::Connection;
-    sub new { bless { hooks => {} }, shift }
-    sub is_connected { !$_[0]{gone} }
-    sub on_end {
-        my ($self, $cb) = @_;
-        my $id = ++$self->{serial};
-        $self->{hooks}{$id} = $cb;
-        return bless [$self->{hooks}, $id], 'Local::Hook';
-    }
-    sub Local::Hook::remove { delete $_[0][0]{$_[0][1]} }
-    sub end {
-        my ($self) = @_;
-        $self->{gone} = 1;
-        $_->() for values %{delete $self->{hooks}};
-    }
-}
+use FindBin;
+use lib "$FindBin::Bin/lib";
+use ExampleConnection;
 
 my $app = do './examples/22-report-room/app.pl' or die $@ || $!;
 my ($ledger, $timer);
@@ -35,7 +21,7 @@ sub request {
     my ($method, $path, $expected) = @_;
     my @sent;
     $app->({type => 'http', method => $method, path => $path,
-            'pagi.connection' => Local::Connection->new},
+            'pagi.connection' => ExampleConnection->new},
         sub { die 'unexpected receive' }, sub { push @sent, $_[0]; Future->done })->get;
     is $sent[0]{status}, $expected, "$method $path";
     return decode_json($sent[-1]{body});
@@ -43,7 +29,7 @@ sub request {
 
 sub viewer {
     my ($path, $gate) = @_;
-    my $conn = Local::Connection->new;
+    my $conn = ExampleConnection->new;
     my @sent;
     my $call = $app->({type => 'sse', method => 'GET', path => $path,
                        'pagi.connection' => $conn},
@@ -83,6 +69,26 @@ subtest 'one disconnect, one deadline and one successful empty result' => sub {
     is $again->[-2]{event}, 'result', 'rejoin after commit';
 };
 
+subtest 'a cancelled viewer releases its own deadline and observer' => sub {
+    my $id = request('POST', '/run/sales', 202)->{id};
+    my ($call, $conn) = viewer("/watch/$id/short");
+    $call->cancel;
+    ok $timer->is_cancelled;
+    is $conn->{hooks}, {};
+    is request('GET', '/state', 200)->{waiting}, 0;
+    ok !$ledger->is_ready;
+    like warnings { $ledger->done({rows => []}) }, [qr/committed/];
+};
+
+subtest 'a failure reaches a waiting viewer as a report event' => sub {
+    my $id = request('POST', '/run/fail', 202)->{id};
+    my ($call, $conn, $sent) = viewer("/watch/$id/short");
+    like warnings { $ledger->done({rolled_back => 1}) }, [qr/rolled back/];
+    ok $call->is_done && $timer->is_cancelled;
+    is [@{$sent->[-2]}{qw(event data)}], ['failed', 'rolled_back'];
+    is $conn->{hooks}, {};
+};
+
 subtest 'a middleware send can fail after disconnect' => sub {
     my $id = request('POST', '/run/sales', 202)->{id};
     my $gate = Future->new;
@@ -98,7 +104,7 @@ subtest 'a middleware send can fail after disconnect' => sub {
 
 subtest 'a lost POST reply does not cancel the accepted batch' => sub {
     my $gate = Future->new;
-    my $conn = Local::Connection->new;
+    my $conn = ExampleConnection->new;
     my $call = $app->({type => 'http', method => 'POST', path => '/run/sales',
                        'pagi.connection' => $conn},
         sub { die 'unexpected receive' },
@@ -125,16 +131,20 @@ subtest 'the worker observes rollback after everyone leaves' => sub {
 
 subtest 'shutdown joins an unobserved worker even if the child fails' => sub {
     request('POST', '/run/sales', 202);
-    my @incoming = qw(lifespan.startup lifespan.shutdown);
+    my $stop = Future->new;
+    my @incoming = (Future->done({type => 'lifespan.startup'}), $stop);
     my @sent;
     my $shutdown = $app->({type => 'lifespan', state => {}},
-        sub { Future->done({type => shift @incoming}) },
+        sub { shift @incoming or die 'extra receive' },
         sub { push @sent, $_[0]{type}; Future->done });
     is \@sent, ['lifespan.startup.complete'];
     ok !$shutdown->is_ready;
+    $stop->done({type => 'lifespan.shutdown'});
+    is \@incoming, [];
+    ok !$shutdown->is_ready && @sent == 1, 'wait for the batch before acknowledging shutdown';
     like warnings { $ledger->fail("worker failed\n") }, [qr/worker failed/];
     ok $shutdown->is_done;
-    is $sent[-1], 'lifespan.shutdown.complete';
+    is \@sent, [qw(lifespan.startup.complete lifespan.shutdown.complete)];
 };
 
 done_testing;

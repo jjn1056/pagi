@@ -34,6 +34,10 @@ async sub app ($scope, $receive, $send) {
             more => $more,
         });
 
+        # This sleep is deliberately unguarded. If the client leaves, it
+        # still runs. A second is cheap here. Your app might check
+        # $conn->is_connected before generating an expensive chunk, but
+        # still finish a required audit write.
         await Future::IO->sleep(1) if $more;
     }
 

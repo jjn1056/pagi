@@ -3,9 +3,9 @@ use IO::Select;
 use IO::Socket::INET;
 use Time::HiRes qw(time);
 
-# A client that reads while it writes, to watch both directions at once.
-# It uploads 5, 10 and -3 over four seconds and prints every line that comes
-# back as it arrives. With "leave", it hangs up after the second number.
+# Pause between numbers so we can see each reply before the next upload.
+# Send 5, 10 and -3, then finish the upload to get the summary.
+# With "leave", hang up after sending the second number.
 #
 #   perl examples/20-streaming-echo/client.pl 5020
 #   perl examples/20-streaming-echo/client.pl 5020 leave

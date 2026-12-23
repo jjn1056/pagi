@@ -2,18 +2,13 @@ use v5.40;
 use Future::AsyncAwait;
 
 async sub handle_lifespan ($scope, $receive, $send) {
+    await $receive->();  # lifespan.startup
     my $state = $scope->{state} //= {};
+    $state->{greeting} = 'Hello from lifespan';
+    await $send->({ type => 'lifespan.startup.complete' });
 
-    while (1) {
-        my $event = await $receive->();
-        if ($event->{type} eq 'lifespan.startup') {
-            $state->{greeting} = 'Hello from lifespan';
-            await $send->({ type => 'lifespan.startup.complete' });
-        }
-        elsif ($event->{type} eq 'lifespan.shutdown') {
-            return await $send->({ type => 'lifespan.shutdown.complete' });
-        }
-    }
+    await $receive->();  # lifespan.shutdown
+    return await $send->({ type => 'lifespan.shutdown.complete' });
 }
 
 async sub handle_http ($scope, $send) {

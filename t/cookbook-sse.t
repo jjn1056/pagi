@@ -16,23 +16,10 @@ use Future;
 use IO::Async::Loop;
 use Future::IO::Impl::IOAsync;
 
-{
-    package Local::Subscriber;
-    sub is_connected { !$_[0]{gone} }
-    sub disconnect {
-        my ($self) = @_;
-        $self->{gone} = 1;
-        $_->() for values %{$self->{hooks}};
-    }
-    sub end_future { $_[0]{end} ||= Future->new }
-    sub on_end {
-        my ($self, $cb) = @_;
-        my $id = ++$self->{serial};
-        $self->{hooks}{$id} = $cb;
-        return bless [$self->{hooks}, $id], 'Local::Hook';
-    }
-    sub Local::Hook::remove { delete $_[0][0]{$_[0][1]} }
-}
+use lib "$FindBin::Bin/lib";
+use ExampleConnection;
+
+sub Local::Hook::remove { delete $_[0][0]{$_[0][1]} }
 
 $SIG{ALRM} = sub { die "cookbook test timed out\n" };
 alarm 15;
@@ -59,7 +46,7 @@ subtest 'Broadcasting events: a client that stays gets every event and the close
     # client stays, so later receives wait.
     my @receives = ({ type => 'sse.request', body => '', more => 0 });
     my $receive = sub { @receives ? Future->done(shift @receives) : $loop->new_future };
-    my $conn = bless {}, 'Local::Subscriber';
+    my $conn = ExampleConnection->new;
     my @sent;
     my $send = sub { push @sent, $_[0]; return Future->done };
 
@@ -76,7 +63,7 @@ subtest 'Broadcasting events: a client that leaves gets no more events and no cl
     my $app = recipe('Broadcasting events');
 
     my @sent;
-    my $conn = bless {}, 'Local::Subscriber';
+    my $conn = ExampleConnection->new;
     my $send = sub {
         return Future->fail("gone\n", 'pagi.disconnected', 'client_closed') if $conn->{gone};
         push @sent, $_[0];
@@ -99,7 +86,7 @@ subtest 'a long interval owns only its timer' => sub {
     no warnings 'redefine';
     local *Future::IO::sleep = sub { push @timers, Future->new; return $timers[-1] };
     my $start = sub {
-        $conn = bless {}, 'Local::Subscriber';
+        $conn = ExampleConnection->new;
         @timers = @sent = ();
         return $app->({ type => 'sse', 'pagi.connection' => $conn },
             sub { die 'unexpected receive' }, sub {
@@ -112,7 +99,7 @@ subtest 'a long interval owns only its timer' => sub {
     my $call = $start->();
     $timers[-1]->done;
     is scalar keys %{$conn->{hooks}}, 1, 'only the next wait has a registration';
-    $conn->disconnect;
+    $conn->end;
     ok $timers[-1]->is_cancelled && $call->is_done, 'disconnect wakes the idle handler';
     is \@sent, [qw(sse.start sse.send)], 'no more events or close';
     is $conn->{hooks}, {}, 'no retired timer retained';
@@ -133,7 +120,7 @@ subtest 'a long interval owns only its timer' => sub {
     $audit = Future->new;
     $call = $start->();
     $timers[-1]->done;
-    $conn->disconnect;
+    $conn->end;
     $audit->done;
     ok $call->is_done;
     is scalar @timers, 1, 'a successful late send cannot start another wait';
@@ -142,7 +129,7 @@ subtest 'a long interval owns only its timer' => sub {
     $call = $start->();
     $timers[-1]->done;
     is $conn->{hooks}, {}, 'the timer registration is gone before the send';
-    $conn->disconnect;
+    $conn->end;
     ok !$call->is_ready && !$audit->is_ready, 'send middleware still owns its work';
     $audit->fail("audit failed\n");
     is scalar $call->failure, "audit failed\n", 'a late send failure survives';
@@ -174,7 +161,7 @@ sub next_update { $update }
 for my $exit (qw(audit idle eof cleanup)) {
     subtest "flow control retains the SSE subscription through $exit" => sub {
         my $app = recipe('Pausing a producer you do not control');
-        my $conn = bless {}, 'Local::Subscriber';
+        my $conn = ExampleConnection->new;
         my $transport = bless {}, 'Local::Transport';
         my $audit = Future->new;
         my $next = $exit eq 'eof' ? Future->done(undef) : Future->new;
@@ -190,21 +177,21 @@ for my $exit (qw(audit idle eof cleanup)) {
         is [$feed->{paused}, $feed->{resumed}], [1, 1];
         if ($exit eq 'cleanup') {
             $feed->{cleanup} = Future->new;
-            $conn->disconnect;
+            $conn->end;
             $audit->fail("peer left\n", 'pagi.disconnected', 'client_closed');
             ok !$call->is_ready, 'cleanup still in progress';
             is $transport, {}, 'the hooks are gone before cleanup';
             $feed->{cleanup}->fail("cancel failed\n", 'subscription', 57);
             is [$call->failure], ["cancel failed\n", 'subscription', 57];
         } elsif ($exit eq 'audit') {
-            $conn->disconnect;
+            $conn->end;
             ok !$call->is_ready && !$feed->{cancelled};
             $audit->fail("audit failed\n");
             is scalar $call->failure, "audit failed\n";
         } else {
             $audit->done;
             if ($exit eq 'idle') {
-                $conn->disconnect;
+                $conn->end;
                 ok $next->is_done;
             }
             ok $call->is_done;
@@ -217,7 +204,7 @@ for my $exit (qw(audit idle eof cleanup)) {
 
 subtest 'an update failure reaches the WebSocket caller intact' => sub {
     my $app = recipe('Keeping a slow client current instead of stale');
-    my $conn = bless {}, 'Local::Subscriber';
+    my $conn = ExampleConnection->new;
     $update = Future->new;
     my $call = $app->({type => 'websocket', 'pagi.connection' => $conn},
         sub { Future->done({type => 'websocket.connect'}) }, sub { Future->done });
@@ -229,13 +216,13 @@ subtest 'an update failure reaches the WebSocket caller intact' => sub {
 
 subtest 'flow control stops an idle WebSocket update on disconnect' => sub {
     my $app = recipe('Keeping a slow client current instead of stale');
-    my $conn = bless {}, 'Local::Subscriber';
+    my $conn = ExampleConnection->new;
     $update = Future->new;
     my @sent;
     my $call = $app->({type => 'websocket', 'pagi.connection' => $conn},
         sub { Future->done({type => 'websocket.connect'}) },
         sub { push @sent, $_[0]{type}; Future->done });
-    $conn->disconnect;
+    $conn->end;
     ok $update->is_cancelled && $call->is_done;
     is \@sent, ['websocket.accept'];
 };

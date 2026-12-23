@@ -2,6 +2,7 @@ use v5.40;
 use Future;
 use Future::AsyncAwait;
 use Future::IO;
+use WWW::Form::UrlEncoded qw(parse_urlencoded);
 
 # Only the next tick is disposable. Query parameters pick a case:
 #
@@ -12,24 +13,21 @@ use Future::IO;
 #   /?size=65536&every=0   big events, as fast as they go (a client that stops reading)
 #   /?deadline=2           our own limit: give up after 2 seconds
 
-sub query ($scope) {
-    return map { split /=/, $_, 2 } split /&/, ($scope->{query_string} // '');
-}
-
 async sub app ($scope, $receive, $send) {
     die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'sse';
     my $conn = $scope->{'pagi.connection'};
-    my %q = query($scope);
+    my %q = parse_urlencoded($scope->{query_string});
 
     await $send->({ type => 'sse.start', status => 200 });
 
-    # Our own deadline: abort ends the scope, like any other end.
-    my $deadline = $q{deadline}
-        ? Future::IO->sleep($q{deadline})->on_done(sub { $conn->abort("gave up after $q{deadline}s") })
-        : undef;
+    my $seconds = $q{deadline};
+    return await send_ticks($conn, $send, \%q) unless $seconds;
+
+    my $deadline = Future::IO->sleep($seconds);
+    $deadline->on_done(sub { $conn->abort("gave up after ${seconds}s") });
 
     my $feed = send_ticks($conn, $send, \%q);
-    $feed->on_ready(sub { $deadline->cancel unless $deadline->is_ready }) if $deadline;
+    $feed->on_ready(sub { $deadline->cancel });
     await $feed;
 }
 
@@ -41,19 +39,12 @@ sub read_tick ($number, $fail_at) {
 }
 
 async sub send_ticks ($conn, $send, $q) {
-    # Only the private timer can be abandoned. Always await an in-flight send.
-    my $wait;
-    $conn->on_end(sub { $wait->cancel if $wait && !$wait->is_ready });
-
+    my $interval = $q->{every} // 0.5;
     my $ticks = 0;
     my $source_failed;
     while ($conn->is_connected && (!$q->{n} || $ticks < $q->{n})) {
-        $wait = Future::IO->sleep($q->{every} // 0.5);
-        try { await $wait }
-        catch ($error) {
-            last if $wait->is_cancelled && !$conn->is_connected;
-            die $error;
-        }
+        # Both waits are private. The send below must finish even if the client leaves.
+        await Future->wait_any(Future::IO->sleep($interval), $conn->end_future);
         last unless $conn->is_connected;
 
         my $next = await read_tick($ticks + 1, $q->{fail})->catch(

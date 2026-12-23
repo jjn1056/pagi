@@ -26,13 +26,9 @@ async sub report ($state) {
     return @rows;
 }
 
-async sub run_ledger ($mode) {
+sub run_ledger ($mode) {
     require Future::IO::Function;
-    my $pool = Future::IO::Function->new(max_workers => 1, code => \&ledger);
-    my $result = $pool->call(args => [$mode]);
-    # Let this batch finish and collect its child, even if the call fails.
-    await $pool->stop;
-    return await $result;
+    return Future::IO::Function->call_once(code => \&ledger, args => [$mode]);
 }
 
 # Only the child opens SQLite and sleeps between inserts.

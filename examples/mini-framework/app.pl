@@ -1,4 +1,5 @@
 use v5.40;
+use Future;
 use Future::AsyncAwait;
 use Future::IO;
 
@@ -102,18 +103,11 @@ $app->get('/hello/:name' => sub ($req) {
 # An async handler: it can `await` slow work (a database call, an outbound HTTP
 # request, a timer) and the server keeps serving everyone else in the meantime.
 $app->get('/slow/:secs' => async sub ($req) {
-    # Raw Future bookkeeping belongs to the route that owns this timer.
     my $conn = $req->{scope}{'pagi.connection'};
     my $seconds = $req->{params}{secs};
-    my $timer = Future::IO->sleep($seconds);
-    my $registration = $conn->on_end(sub { $timer->cancel unless $timer->is_ready });
-    $timer->on_ready(sub { $registration->remove });
-    try {
-        await $timer;
-    } catch ($error) {
-        return if $timer->is_cancelled && !$conn->is_connected;
-        die $error;
-    }
+    # The route owns both waits. A disconnect can safely cancel this timer.
+    await Future->wait_any(Future::IO->sleep($seconds), $conn->end_future);
+    return unless $conn->is_connected;
     "Waited ${seconds}s without blocking another request.\n";
 });
 

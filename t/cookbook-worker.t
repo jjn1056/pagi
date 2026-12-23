@@ -22,7 +22,7 @@ die $@ if $@;
 my $file = "$root/examples/22-report-room/index.html";
 my $expected = Digest::SHA->new(256)->addfile($file, 'b')->hexdigest;
 is file_digest($file)->get, $expected, 'the recipe returns the child result';
-ok file_digest("$file/missing")->await->is_failed, 'a failed call survives pool shutdown';
+ok file_digest("$file/missing")->await->is_failed, 'a worker error reaches the caller';
 
 require "$root/examples/22-report-room/Batch.pm";
 {

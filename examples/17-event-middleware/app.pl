@@ -1,5 +1,5 @@
 use v5.40;
-use Future;
+use Future 0.51;
 use Future::AsyncAwait;
 use Future::IO;
 use Future::Selector;
@@ -7,18 +7,20 @@ use Future::Selector;
 # Deliver typed ticks through $receive so layers inside this middleware
 # can handle them like protocol events. Example 14 subscribes in the app.
 package EventHub {
-    sub new ($class) { bless { count => 0, waiters => [] }, $class }
-    sub next_tick ($self) {
-        my $tick = Future->new;
-        push $self->{waiters}->@*, $tick;
-        return $tick;
-    }
+    sub new ($class) { bless { count => 0 }, $class }
+    sub next_tick ($self) { $self->{tick} //= Future->new }
 
     sub publish ($self) {
-        my $count = ++$self->{count};
-        # Waking a reader can immediately subscribe it to the next tick.
-        for my $tick (splice $self->{waiters}->@*) {
-            $tick->done($count) unless $tick->is_ready;
+        my $number = ++$self->{count};
+        # A reader can ask for another tick inside done.
+        my $waiting = delete $self->{tick} or return;
+        $waiting->done($number);
+    }
+
+    async sub run ($self) {
+        while (1) {
+            await Future::IO->sleep(2);
+            $self->publish;
         }
     }
 }
@@ -27,23 +29,16 @@ sub with_ticks ($inner) {
     my $hub;   # created on lifespan startup; one per worker, shared by all scopes
 
     return async sub ($scope, $receive, $send) {
-        # The middleware owns the lifespan: it starts and runs the ticker here,
-        # rooted in this frame, so the inner app never sees lifespan at all.
+        # The middleware handles lifespan for the inner app.
         if ($scope->{type} eq 'lifespan') {
+            await $receive->();  # lifespan.startup
             $hub = EventHub->new;
-            while (1) { last if (await $receive->())->{type} eq 'lifespan.startup' }
             await $send->({ type => 'lifespan.startup.complete' });
 
-            my $ticker = (async sub {
-                while (1) {
-                    await Future::IO->sleep(2);
-                    $hub->publish;
-                }
-            })->();
-            my $shutdown = (async sub {
-                while (1) { return if (await $receive->())->{type} eq 'lifespan.shutdown' }
-            })->();
-            await Future->wait_any($shutdown, $ticker);
+            await Future->wait_any(
+                $hub->run,
+                $receive->(),  # lifespan.shutdown
+            );
 
             await $send->({ type => 'lifespan.shutdown.complete' });
             return;
@@ -64,10 +59,14 @@ sub with_ticks ($inner) {
         my $wrapped_receive = async sub {
             unless (%ready) {
                 $selector->add(data => 'input', f => $input = $receive->()) unless $input;
-                $selector->add(data => 'tick', f => $tick = $hub->next_tick) unless $tick;
+                # Give cleanup a private wait it can cancel without stopping the tick.
+                unless ($tick) {
+                    $tick = Future->wait_any(also => $hub->next_tick);
+                    $selector->add(data => 'tick', f => $tick);
+                }
                 # If the reader cancels, keep the selection for its next call.
                 $batch //= $selector->select;
-                %ready = await $batch->without_cancel;
+                %ready = await Future->wait_any(also => $batch);
                 undef $batch;
             }
             if (my $event = delete $ready{input}) {
@@ -81,7 +80,7 @@ sub with_ticks ($inner) {
         my $app = Future->call($inner, $scope, $wrapped_receive, $send);
         # This outermost layer reads directly from the server. Only that
         # contract lets it discard an unused receive. If another layer
-        # wraps receive, join it instead (examples 18 and 20).
+        # wraps receive, wait for it to finish (example 18).
         $app->on_ready(sub {
             for my $wait ($input, $tick, $batch) {
                 $wait->cancel if $wait && !$wait->is_ready;
@@ -103,6 +102,8 @@ my $app = async sub ($scope, $receive, $send) {
 
     while (1) {
         my $event = await $receive->();
+        # Another layer may have finished the response. Exit here or
+        # the loop can keep reading the same end event without pausing.
         last if $event->{type} eq 'http.disconnect';
         next unless $event->{type} eq 'tick';
 

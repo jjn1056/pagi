@@ -213,6 +213,10 @@ trailers. C<on_disconnect> observes the interruption independently.
                 more => $more,
             });
 
+            # This sleep is deliberately unguarded. If the client leaves, it
+            # still runs. A second is cheap here. Your app might check
+            # $conn->is_connected before generating an expensive chunk, but
+            # still finish a required audit write.
             await Future::IO->sleep(1) if $more;
         }
 
@@ -404,6 +408,8 @@ reason to check between the writes that make up the order.
     Reading HTTP or SSE input         The receive fails with pagi.disconnected
     Sending HTTP, SSE or WebSocket     The send fails with pagi.disconnected
     Finishing a short wait             Let the next send report the interruption
+    Waiting on a private timer        Future->wait_any($timer, $conn->end_future)
+    Waiting on a shared tick          Future->wait_any(also => $tick, $conn->end_future)
     Waiting on a private subscription  Use $conn->on_end to wake the reader
     Waiting for input and a timer      Add $conn->end_future to the selector
 
@@ -483,15 +489,20 @@ delivered it. Cancelling that receive and starting another can lose the
 message.
 
 In F<examples/14-periodic-events> the stream needs only the next tick
-from the worker. A disconnect wakes only this handler. The worker
-keeps running both timers.
+from the worker. Since Future 0.51, C<< also => >> protects the shared
+tick if this viewer leaves. A winning tick cancels the private end
+observer, so each iteration asks for a fresh one.
 
     use v5.40;
+    use Future 0.51;
     use Future::AsyncAwait;
 
     async sub send_ticks ($conn, $send, $hub) {
         while ($conn->is_connected) {
-            my $tick = await $hub->next_tick($conn);
+            my $tick = await Future->wait_any(
+                also => $hub->next_tick,
+                $conn->end_future,
+            );
             last unless $conn->is_connected;
             await $send->({
                 type => 'http.response.body', body => qq({"tick":$tick}\n), more => 1,
@@ -499,13 +510,19 @@ keeps running both timers.
         }
     }
 
-When both input and ticks still matter, use one L<Future::Selector>
-for the loop. Handle one event per turn. If both are ready, handle the
-input first and keep the tick for the next turn. That gives C<bye> in
-F<examples/18-bidirectional-websocket> and EOF in F<examples/20-streaming-echo>
-a chance to stop the loop before it sends another tick. Both examples
-await sends directly. Await required cleanup directly too, so a disconnect
-cannot cut it short.
+A shared Future can retain callback records until it completes.
+For a long-lived input, see L<PAGI::EventLoops/Keeping input across ticks>.
+
+F<examples/20-streaming-echo> sends a running total as numbers arrive
+in an HTTP upload. Each reply depends on input, so the handler can
+await a read, send its replies and go back to reading.
+
+F<examples/18-bidirectional-websocket/app.pl> sends ticks even when the
+client is quiet. It uses one L<Future::Selector> for the loop. If input
+and a tick are both ready, handle the input first so C<bye> can stop
+the loop before another tick goes out. This handler can cancel its bare
+server read on exit. For a receive that includes work that must finish,
+see F<examples/18-bidirectional-websocket/wrapped-receive.pl>.
 
 If other layers need to see ticks, F<examples/17-event-middleware> puts
 the selector in middleware and delivers typed events through C<$receive>.
@@ -643,34 +660,19 @@ L</Detecting client disconnect>.
 
 Suppose you send a heartbeat every 30 seconds. You want the handler to
 return as soon as the tab closes, even if it just started the timer.
-This local C<elapsed> helper uses raw PAGI. It creates a fresh timer
-for each pause, so this handler can safely cancel it.
+Both the timer and the end observer belong to this one wait.
 
     use v5.40;
+    use Future;
     use Future::AsyncAwait;
     use Future::IO;
-
-    async sub elapsed ($conn, $seconds) {
-        return 0 unless $conn->is_connected;
-
-        my $timer = Future::IO->sleep($seconds);
-        my $registration = $conn->on_end(sub { $timer->cancel unless $timer->is_ready });
-        $timer->on_ready(sub { $registration->remove });
-
-        try {
-            await $timer;
-        } catch ($error) {
-            return 0 if $timer->is_cancelled && !$conn->is_connected;
-            die $error;
-        }
-        return 1;
-    }
 
     my $app = async sub ($scope, $receive, $send) {
         my $conn = $scope->{'pagi.connection'};
         await $send->({ type => 'sse.start', status => 200 });
 
-        while (await elapsed($conn, 30)) {
+        while ($conn->is_connected) {
+            await Future->wait_any(Future::IO->sleep(30), $conn->end_future);
             last unless $conn->is_connected;
             await $send->({ type => 'sse.send', event => 'ping', data => 'alive' });
         }
@@ -678,15 +680,13 @@ for each pause, so this handler can safely cancel it.
 
     $app;
 
-Each timer removes its own C<on_end> callback when it settles. Otherwise
-a long stream could accumulate one callback for every heartbeat.
-C<elapsed> returns false if the scope has ended before the wait starts
-or disconnect cancels the timer. Other failures propagate.
+If the client leaves, C<wait_any> cancels the timer. If the timer
+fires first, C<wait_any> cancels the end observer. The next iteration
+creates a fresh pair. Timer failures propagate to the caller.
 
 The timer can expire after the server records a disconnect but before
-it runs the callback. Check C<is_connected> again before sending. If a
-send has already started, await it in full so you see any middleware
-failure. Keep shared work and required writes out of the timer callback.
+it delivers the notification. Check C<is_connected> before sending.
+Await each send separately so middleware can finish or report a failure.
 
 See F<examples/21-sse-endings> for a runnable stream with a deadline.
 
@@ -772,6 +772,7 @@ next, fresher one. Here C<next_update> can wait indefinitely. It returns a
 fresh, cancellable wait for this client alone.
 
     use v5.40;
+    use Future;
     use Future::AsyncAwait;
 
     my $app = async sub ($scope, $receive, $send) {
@@ -785,17 +786,8 @@ fresh, cancellable wait for this client alone.
         my $has_mark = $transport && $transport->can('high_water_mark');
 
         my $conn = $scope->{'pagi.connection'};
-        my $wait;
-        $conn->on_end(sub { $wait->cancel if $wait && !$wait->is_ready });
         while ($conn->is_connected) {
-            $wait = next_update();
-            my $update;
-            try {
-                $update = await $wait;
-            } catch ($error) {
-                last if $wait->is_cancelled && !$conn->is_connected;
-                die $error;
-            }
+            my $update = await Future->wait_any(next_update(), $conn->end_future);
             last unless $conn->is_connected && defined $update;
 
             my $buffered = $transport ? $transport->buffered_amount : 0;
@@ -896,26 +888,23 @@ L<PAGI::Spec::Www/"Transport Flow Control">.
 
 I<Example: F<examples/06-lifespan-state>>
 
-The C<lifespan> scope runs once per process, around startup and shutdown. Reply
-to each event, and use it to build state that later requests read from
-C<< $scope->{state} >>. This complete app handles both scope types:
+Each server worker offers the application a C<lifespan> scope. This app
+expects the two standard events, startup followed by shutdown. It sets
+the greeting before acknowledging startup so the first HTTP request can
+already use it.
 
     use v5.40;
     use Future::AsyncAwait;
 
     my $app = async sub ($scope, $receive, $send) {
         if ($scope->{type} eq 'lifespan') {
+            await $receive->();  # lifespan.startup
             my $state = $scope->{state} //= {};
-            while (1) {
-                my $event = await $receive->();
-                if ($event->{type} eq 'lifespan.startup') {
-                    $state->{greeting} = 'Hello from lifespan';
-                    await $send->({ type => 'lifespan.startup.complete' });
-                }
-                elsif ($event->{type} eq 'lifespan.shutdown') {
-                    return await $send->({ type => 'lifespan.shutdown.complete' });
-                }
-            }
+            $state->{greeting} = 'Hello from lifespan';
+            await $send->({ type => 'lifespan.startup.complete' });
+
+            await $receive->();  # lifespan.shutdown
+            return await $send->({ type => 'lifespan.shutdown.complete' });
         }
 
         die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'http';
@@ -931,8 +920,8 @@ C<< $scope->{state} >>. This complete app handles both scope types:
 
     $app;
 
-Not every server or run drives lifespan, so an app should still work when the
-startup event never arrives (hence the C<// {}> and C<// 'Hello'> fallbacks).
+Shared state is optional. If the server omits C<state> from the HTTP
+scope, the request handler falls back to C<Hello>.
 
 Each request gets a B<shallow copy> of C<state>, so this read-only pattern -- set
 a value at startup, read it in requests -- is exactly what it is built for. To
@@ -945,43 +934,50 @@ L<PAGI::Spec::Lifespan/Lifespan State>.
 
 I<Example: F<examples/19-shutdown-cleanup>>
 
-When the server shuts down it ends each open connection -- a WebSocket gets
-a Close with code C<1012> ("Service Restart") -- and the application's
-C<receive> resolves with the disconnect. The connection object then reports
-why: C<< $scope->{'pagi.connection'}->disconnect_reason >> is
-C<server_shutdown>, on every transport and every scope type (it is one of the
-standard reason tokens, so a peer cannot fake it, as it could the reason text
-of its own WebSocket Close). That is the application's cue to clean up: save what the
-connection was holding, tell another service. The server waits, within its
-shutdown timeout, for each application to return, and sends
-C<lifespan.shutdown> only after that, so cleanup that awaits I/O finishes
-before the process exits.
+On shutdown the server closes each accepted WebSocket with code C<1012>
+("Service Restart"). A peer can send the same code and reason text.
+Use the connection's C<disconnect_reason> to tell who initiated shutdown.
+Only the server can set that token to C<server_shutdown>.
 
-    my $event = await $receive->();
-    return unless $event->{type} eq 'websocket.connect';
+The connection can end while the handler is acknowledging a message.
+If the send fails, the loop never reads C<websocket.disconnect>. Save
+the session after the loop in either case.
+
+    return unless (await $receive->())->{type} eq 'websocket.connect';
     await $send->({ type => 'websocket.accept' });
 
+    my $id = ++$next_id;
     my @messages;
-    while (1) {
-        $event = await $receive->();
-        last if $event->{type} eq 'websocket.disconnect';
-        next unless $event->{type} eq 'websocket.receive';
-        push @messages, $event->{text} // '';
-        await $send->({ type => 'websocket.send', text => "noted: " . scalar(@messages) });
+    my $error;
+    try {
+        while (1) {
+            my $event = await $receive->();
+            if ($event->{type} eq 'websocket.disconnect') {
+                my $why = $scope->{'pagi.connection'}->disconnect_reason // 'client left';
+                $why = 'client left' if $why eq 'client_closed';
+                $why = 'server shutdown' if $why eq 'server_shutdown';
+                print STDERR "session $id: ended ($why, code $event->{code})\n";
+                last;
+            }
+            next unless $event->{type} eq 'websocket.receive';
+            push @messages, $event->{text} // '';
+            await $send->({ type => 'websocket.send', text => "noted: " . scalar(@messages) });
+        }
+    } catch ($e) {
+        $error = $e;
     }
 
-    my $conn = $scope->{'pagi.connection'};
-    my $why = ($conn->disconnect_reason // '') eq 'server_shutdown'
-            ? 'server shutdown' : 'client left';
-    print STDERR "session $id: ended ($why, code $event->{code})\n";
-    await save_session($id, \@messages);
+    await save_session($id, \@messages)->on_fail(sub { warn $error if defined $error });
+    die $error if defined $error;
 
-Do per-connection cleanup here, where the connection's state is, and
-process-wide cleanup (closing a database pool) in C<lifespan.shutdown>, which
-comes after every connection's application has returned. An application that
-does not return -- one that ignores its disconnect and keeps looping -- holds
-the shutdown until the server's timeout, after which the server stops waiting
-for it.
+If the save succeeds, the caller still sees any read or write failure.
+If both operations fail, C<on_fail> logs the first error and C<await>
+propagates the save failure.
+
+Keep per-connection cleanup here, where the messages are. The server
+waits for handlers to return up to its shutdown deadline, then sends
+C<lifespan.shutdown>. Use that event for process-wide cleanup such as
+closing a database pool. The deadline can expire with saves still pending.
 
 =head1 SERVER EXTENSIONS
 
@@ -1028,9 +1024,9 @@ The extension mechanism is described in L<PAGI::Spec::Extensions>.
 
 I<Example: F<examples/08-tls-introspection>>
 
-When the connection is over TLS and the server supports the extension,
-C<< $scope->{extensions}{tls} >> carries the connection's security metadata; the
-key is absent for cleartext connections:
+A server that supports the TLS extension supplies C<< $scope->{extensions}{tls} >>
+on TLS connections. A missing extension means the details are unavailable.
+The server may also leave individual fields undefined.
 
     use v5.40;
     use Future::AsyncAwait;
@@ -1038,11 +1034,13 @@ key is absent for cleartext connections:
     my $app = async sub ($scope, $receive, $send) {
         die "Unsupported scope type: $scope->{type}" if $scope->{type} ne 'http';
 
-        my $tls  = $scope->{extensions}{tls};
-        my $body = $tls
-            ? sprintf("TLS version 0x%04x; client cert: %s\n",
-                      $tls->{tls_version} // 0, $tls->{client_cert_name} // '(none)')
-            : "Connection is not using TLS\n";
+        my $tls = $scope->{extensions}{tls};
+        my $body = "TLS details unavailable\n";
+        if ($tls) {
+            my $version = $tls->{tls_version};
+            $body = defined $version ? sprintf("TLS version 0x%04x\n", $version)
+                                     : "TLS version unknown\n";
+        }
 
         await $send->({
             type    => 'http.response.start',
@@ -1054,8 +1052,8 @@ key is absent for cleartext connections:
 
     $app;
 
-The full example pretty-prints more fields (cipher suite, certificate chain) as
-JSON. See L<PAGI::Spec::Tls> for the complete set.
+The full example includes the cipher suite and client certificate name in
+the JSON output. See L<PAGI::Spec::Tls> for the complete set.
 
 =head1 PUTTING IT TOGETHER
 
@@ -1070,24 +1068,20 @@ L<Future::IO::Function> the path and let a child do both jobs.
     use Future::AsyncAwait;
     use Future::IO::Function;
 
-    async sub file_digest ($path) {
-        my $pool = Future::IO::Function->new(
-            max_workers => 1,
+    sub file_digest ($path) {
+        return Future::IO::Function->call_once(
             code => sub ($file) {
                 return Digest::SHA->new(256)->addfile($file, 'b')->hexdigest;
             },
+            args => [$path],
         );
-        my $result = $pool->call(args => [$path]);
-        await $pool->stop;
-        return await $result;
     }
 
     my $digest = await file_digest('downloads/report.csv');
 
-Why call C<stop> before reading the result? This pool has one job.
-C<stop> lets accepted calls finish and waits for the child to exit.
-The call's Future holds the digest or the error. By the time a failed
-call throws at C<await>, the pool has already collected the child.
+C<call_once> starts a fresh child and collects it before delivering the
+digest or the error. Cancelling the Future stops waiting. The work and
+cleanup continue while the event loop runs.
 
 For frequent calls, create one pool per server worker at lifespan startup
 and await C<stop> at shutdown. Each request can then await its own
@@ -1107,27 +1101,28 @@ SSE requests watch it. The first gives up after two seconds. The second
 gets the report. Close the tab during the pause between inserts, then
 reopen it to see what the worker recorded.
 
-F<Batch.pm> uses the same one-job pool as L</Running blocking work in a child process>.
+F<Batch.pm> uses C<call_once> as in L</Running blocking work in a child process>.
 The child opens SQLite and runs both inserts and the commit or rollback
 in one call. The database handle stays in the child.
 
-The application keeps one Future for the transaction and a separate
-Future for each waiting viewer. Here is the part of C<watch> that
-handles a departure.
+The worker keeps the transaction Future and creates a shared completion
+signal with C<< Future->wait_all($job->{work}) >>. This signal succeeds
+when the batch settles, even if the transaction failed. The original
+Future keeps the rows or the failure. Each viewer waits on the signal,
+its own end observer and an optional deadline.
 
-    my $leave = sub {
-        my $pending = delete $job->{waiting}{$id} or return;
-        $pending->done(0);
-    };
-    my $registration = $conn->on_end($leave);
+    my @deadline = $short ? (Future::IO->sleep(2)) : ();
+    await Future->wait_any(
+        also => $job->{finished},
+        $conn->end_future,
+        @deadline,
+    );
+    return unless $conn->is_connected;
 
-The deadline can call the same code. Delete the entry first because
-C<done> can resume the handler immediately. When the batch finishes,
-the worker wakes each remaining viewer with C<done(1)>. This lets a
-viewer tell a successful report with zero matches from an expired wait.
-The handler calls C<< $registration->remove >>, retires its timer and
-checks the connection before sending. Any send already in progress still
-runs to completion.
+C<< also => >> protects the batch signal. The remaining waits can be
+cancelled when the viewer leaves or gets the result. Inspect the original
+Future to distinguish an unfinished job, a failure and a successful
+report with zero matches. Await sends separately.
 
 Try the duplicate ticket with both viewers disconnected. The child
 rolls back and counts the remaining sales. The worker reaps the child,
@@ -1146,9 +1141,16 @@ API over B<HTTP> to create and cancel jobs, per-job progress over B<SSE>, and a
 live queue dashboard over B<WebSocket>. It is the most complete demonstration of
 raw PAGI.
 
-Note: it drives C<IO::Async> timers directly, so it runs only under an
-IO::Async-based server such as PAGI::Server -- see its F<README.md> for how it
-could be made loop-agnostic with L<Future::IO>.
+Three workers take job IDs from one L<Future::Queue>. Each SSE viewer
+has a separate queue of progress updates. A disconnect finishes only
+that viewer's queue. At shutdown the app finishes the shared queue to
+wake idle workers and waits for active jobs. Job delays use L<Future::IO>.
+
+Each dashboard has one WebSocket writer. While a send is pending, up to
+128 updates can wait for that browser. If another arrives, the app replaces
+the backlog with the current queue state. This works because the browser
+can rebuild its view from a snapshot. A stream that needs every event
+would need a different policy.
 
 =head1 MIDDLEWARE
 

@@ -4,17 +4,15 @@ use Future::IO;
 
 # Conflation under backpressure with pagi.transport.
 #
-# A high-frequency SSE feed that SKIPS stale readings when the client falls
-# behind, so a slow client always receives the freshest one instead of a growing
-# backlog of old ones. pagi.transport is the server-side analogue of the
-# browser's WebSocket.bufferedAmount.
+# Skip readings when the server's output buffer starts filling up. That
+# gives the backlog a chance to drain. Readings already queued stay queued.
 #
 # See PAGI::Cookbook ("Flow Control") and PAGI::Spec::Www ("Transport Flow
 # Control"). With a fast client nothing is skipped; throttle the client (see the
 # README) to watch the feed conflate.
 
 # Stand-in for a real high-frequency source (market data, a sensor, a metrics
-# stream): a fresh reading every 20ms, padded to ~2KB so a throttled client
+# stream): each reading takes 20ms, padded to ~2KB so a throttled client
 # builds a visible backlog within a few seconds.
 async sub current_reading {
     await Future::IO->sleep(0.02);
@@ -52,7 +50,7 @@ async sub app ($scope, $receive, $send) {
             await $send->({ type => 'sse.send', event => 'reading', data => $reading });
         }
 
-        # Log a summary roughly once a second so you can watch it conflate.
+        # Log every 50 readings, roughly once a second with a fast client.
         warn sprintf "[%s] sent=%d skipped=%d buffered=%d\n",
             ($behind ? 'CONFLATING' : 'healthy'),
             $sent, $skipped, $buffered

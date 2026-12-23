@@ -570,9 +570,12 @@ as for C<disconnect_future>.
     my $reason = await $conn->end_future;   # token, or undef on a clean end
 
 Each call to C<end_future> or C<disconnect_future> creates a separate
-observer. The server MUST release a cancelled observer promptly. Retain
-a single end signal across repeated waits. Dropping a local variable
-does not withdraw a callback already attached to the observer.
+observer. The server MUST release a cancelled observer promptly.
+When C<< Future->wait_any >> cancels the observer after another input
+finishes, obtain a fresh observer for the next wait. With a persistent
+selector, register one observer for the life of the loop. Dropping a
+local variable does not withdraw a callback already attached to the
+observer. See L<PAGI::EventLoops/Choosing where to handle a tick>.
 
 B<Ownership of work.> Ending the scope MUST NOT by itself cancel the
 application Future. The server settles its own protocol operations as
