@@ -1351,6 +1351,11 @@ C</segment> parts with no trailing C</>. Equivalent to C<SCRIPT_NAME> in PSGI.
 
 C<headers> (ArrayRef[ArrayRef[Bytes]]) -- Original HTTP headers. Header names B<must> be lower-cased byte strings and header values must be opaque byte strings.
 
+The server validates request framing. An application can use
+C<Content-Length> to reject an oversized upload early. To enforce a
+size limit even when the header is absent, count the body bytes received
+through C<http.request> events.
+
 =item -
 
 C<client> (ArrayRef[String, Int], optional) -- C<[host, port]> of client
