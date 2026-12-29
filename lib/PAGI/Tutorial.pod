@@ -254,9 +254,13 @@ Try accessing it from a browser by visiting C<http://localhost:5000/>.
   pagi-server -E staging hello.pl
 
 When C<pagi-server> loads your application, C<$ENV{PAGI_ENV}> contains
-C<staging>. You can choose your own environment names. Other launchers
-may leave the variable unset. See L<PAGI::Server::Runner> for the
-defaults and logging options.
+C<staging>. The runner accepts custom environment names. See
+L<PAGI::Server::Runner> for the defaults and logging options.
+
+C<PAGI_ENV> is a convention supported by C<PAGI-Server> and used by
+some components of L<PAGI-Tools|PAGI::Tools>. The PAGI specification
+does not define this variable. Other servers may leave it unset, and
+tools may ignore it or accept a different set of names.
 
 =head3 Inspecting the Scope
 
