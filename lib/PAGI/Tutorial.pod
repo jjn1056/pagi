@@ -249,56 +249,14 @@ You should see:
 
 Try accessing it from a browser by visiting C<http://localhost:5000/>.
 
-=head3 Environment Modes
+=head3 Choosing an environment
 
-pagi-server supports environment modes that control middleware behavior:
+  pagi-server -E staging hello.pl
 
-=over 4
-
-=item B<development> (default when running interactively)
-
-Wraps the application in development-time checks that catch PAGI
-specification violations early; see L<PAGI::Server::Runner>.
-
-=item B<production> (default when running non-interactively)
-
-No middleware is auto-enabled, and access logging is disabled for maximum
-performance. This is the default when running under systemd, docker, cron,
-or any non-TTY environment. Use C<--access-log FILE> or C<--access-log FILE>
-to enable logging.
-
-=item B<none>
-
-Explicit opt-out of all auto-middleware, regardless of TTY detection.
-
-=back
-
-Mode is determined by (in order of precedence):
-
-  1. -E / --env command line flag
-  2. PAGI_ENV environment variable
-  3. Auto-detection: TTY = development, no TTY = production
-
-After determining the mode, pagi-server sets C<PAGI_ENV> to the resolved
-value. Your app can check C<$ENV{PAGI_ENV}> to know what mode it's running
-in, similar to Plack's C<PLACK_ENV>.
-
-Examples:
-
-  # Auto-detect mode (TTY = development)
-  pagi-server hello.pl
-
-  # Explicit production mode
-  pagi-server -E production hello.pl
-
-  # Via environment variable
-  PAGI_ENV=production pagi-server hello.pl
-
-  # Disable auto-middleware even in development
-  pagi-server --no-default-middleware hello.pl
-
-The development mode Lint middleware helps catch common mistakes like forgetting
-to C<await> your C<$send> calls or returning without sending a response.
+When C<pagi-server> loads your application, C<$ENV{PAGI_ENV}> contains
+C<staging>. You can choose your own environment names. Other launchers
+may leave the variable unset. See L<PAGI::Server::Runner> for the
+defaults and logging options.
 
 =head3 Inspecting the Scope
 
