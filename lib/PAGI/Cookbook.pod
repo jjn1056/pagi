@@ -1229,6 +1229,33 @@ L<PAGI::Spec/Middleware>):
       };
   }
 
+=head2 Refusing a WebSocket or SSE connection in middleware
+
+Decide whether to admit the client before calling the inner application.
+Here an outer authentication layer sets C<myapp.can_stream> in the scope.
+If the client lacks permission, send a C<403> and return. Leave C<$receive>
+untouched so an authorized handler gets the first event.
+
+  use v5.40;
+  use Future::AsyncAwait;
+
+  sub with_stream_access ($app) {
+      return async sub ($scope, $receive, $send) {
+          my $type = $scope->{type};
+          if (($type eq 'websocket' || $type eq 'sse') && !$scope->{'myapp.can_stream'}) {
+              await $send->({ type => 'http.response.start', status => 403, headers => [] });
+              await $send->({ type => 'http.response.body', body => 'Forbidden' });
+              return;
+          }
+          await $app->($scope, $receive, $send);
+      };
+  }
+
+If a C<$send> wrapper replaces C<websocket.accept> or C<sse.start> with
+a C<403> and returns successfully, the application may add the client to
+a chat room or subscribe it to a feed that never opened. C<response_started>
+is true for both acceptance and refusal.
+
 =head2 Reporting back to an outer layer
 
 Scope edits travel only inward: a key an inner layer adds never reaches the
